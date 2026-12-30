@@ -6,12 +6,63 @@ from pathlib import Path
 
 import pytest
 import torch
+import torch.nn.functional as F
 
 from kerbal.config import ModelConfig
 from kerbal.model.modeling_kerbal import KerbalForCausalLM
 from kerbal.model.state import HybridCache
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _assert_cached_logits_parity(
+    full_logits: torch.Tensor,
+    cached_logits: torch.Tensor,
+    *,
+    use_bitlinear: bool,
+    label: str,
+) -> None:
+    """Assert full-sequence vs cached-execution logits parity.
+
+    Without BitLinear INT8 activation quantization (``use_bitlinear=False``),
+    chunked-WY vs recurrent DeltaNet and full vs KV-cached GQA are continuous
+    and agree within FP32 precision (``atol=1e-4, rtol=1e-4``; typically <1e-5).
+
+    With BitLinear INT8 STE (``use_bitlinear=True``), per-token AbsMax
+    ``round(x / scale_x)`` is discontinuous at half-integers ``k + 0.5``.
+    Benign ~1e-6 FP32 reduction-order differences between full-sequence GEMM
+    and single-token GEMV (which also vary across CPU ISAs and BLAS thread
+    counts) can cross a ``.5`` boundary, flipping 1 INT8 LSB that cascades
+    through downstream layers into localized logit diffs of ~0.01-0.06.
+    We therefore check bounded max error, tight mean error, and high per-token
+    cosine similarity on the quantized path, while verifying strict ``1e-4``
+    parity with quantization disabled.
+    """
+    assert torch.isfinite(full_logits).all(), f"{label}: non-finite full logits"
+    assert torch.isfinite(cached_logits).all(), f"{label}: non-finite cached logits"
+
+    diff = (full_logits - cached_logits).abs()
+    max_diff = diff.max().item()
+    if not use_bitlinear:
+        assert torch.allclose(full_logits, cached_logits, atol=1e-4, rtol=1e-4), (
+            f"{label} max diff: {max_diff}"
+        )
+        return
+
+    mean_diff = diff.mean().item()
+    vocab = full_logits.shape[-1]
+    min_cos = (
+        F.cosine_similarity(
+            full_logits.reshape(-1, vocab),
+            cached_logits.reshape(-1, vocab),
+            dim=-1,
+        )
+        .min()
+        .item()
+    )
+    assert max_diff < 1e-1, f"{label} max diff: {max_diff} (expected < 0.1)"
+    assert mean_diff < 5e-3, f"{label} mean diff: {mean_diff} (expected < 5e-3)"
+    assert min_cos > 0.98, f"{label} min token cosine similarity: {min_cos} (expected > 0.98)"
 
 
 def test_hybrid_cache_memory_scaling_up_to_32k() -> None:
@@ -83,10 +134,11 @@ def test_prefill_and_decode_matches_full_forward(use_bitlinear: bool) -> None:
 
         combined_logits = torch.cat(decode_logits, dim=1)
 
-    # With BitLinear INT8 STE, GEMM vs GEMV ~1e-7 noise can flip torch.round() by 1 LSB.
-    tol = 1e-2 if use_bitlinear else 1e-4
-    assert torch.allclose(full_logits, combined_logits, atol=tol, rtol=tol), (
-        f"Prefill+decode max diff: {(full_logits - combined_logits).abs().max().item()}"
+    _assert_cached_logits_parity(
+        full_logits,
+        combined_logits,
+        use_bitlinear=use_bitlinear,
+        label="Prefill+decode",
     )
 
     # Buffers must remain allocated at identical addresses (CUDA-Graph safe in-place updates).
@@ -102,8 +154,27 @@ def test_prefill_and_decode_matches_full_forward(use_bitlinear: bool) -> None:
         rerun_logits = model(tokens[:, :prefill_len], cache=cache)["logits"]
     assert torch.allclose(rerun_logits, prefill_out["logits"], atol=0.0, rtol=0.0)
 
+    # Confirm any BitLinear diff > 1e-4 comes solely from INT8 boundary rounding:
+    # disabling QAT on the same BitLinear model restores strict FP32 parity.
+    if use_bitlinear:
+        model.set_qat_enabled(False)
+        cache.reset()
+        with torch.no_grad():
+            full_fp32 = model(tokens)["logits"]
+            parts = [model(tokens[:, :prefill_len], cache=cache)["logits"]]
+            for pos in range(prefill_len, tokens.shape[1]):
+                parts.append(model(tokens[:, pos : pos + 1], cache=cache)["logits"])
+            combined_fp32 = torch.cat(parts, dim=1)
+        _assert_cached_logits_parity(
+            full_fp32,
+            combined_fp32,
+            use_bitlinear=False,
+            label="Prefill+decode (BitLinear QAT disabled)",
+        )
 
-def test_multichunk_cached_prefill_matches_full_forward() -> None:
+
+@pytest.mark.parametrize("use_bitlinear", [False, True])
+def test_multichunk_cached_prefill_matches_full_forward(use_bitlinear: bool) -> None:
     torch.manual_seed(2718)
     cfg = ModelConfig(
         name="hybrid-multichunk-test",
@@ -117,7 +188,7 @@ def test_multichunk_cached_prefill_matches_full_forward() -> None:
         deltanet_chunk_size=16,
         ffn_hidden=128,
         max_seq_len=128,
-        use_bitlinear=True,
+        use_bitlinear=use_bitlinear,
         bitlinear_group_size=32,
     )
     model = KerbalForCausalLM(cfg).eval()
@@ -132,6 +203,25 @@ def test_multichunk_cached_prefill_matches_full_forward() -> None:
         split_logits = torch.cat([out1, out2, out3], dim=1)
 
     assert cache.seq_pos == 55
-    assert torch.allclose(full_logits, split_logits, atol=1e-4, rtol=1e-4), (
-        f"Multi-chunk prefill max diff: {(full_logits - split_logits).abs().max().item()}"
+    _assert_cached_logits_parity(
+        full_logits,
+        split_logits,
+        use_bitlinear=use_bitlinear,
+        label="Multi-chunk prefill",
     )
+
+    if use_bitlinear:
+        model.set_qat_enabled(False)
+        cache.reset()
+        with torch.no_grad():
+            full_fp32 = model(tokens)["logits"]
+            o1 = model(tokens[:, :23], cache=cache)["logits"]
+            o2 = model(tokens[:, 23:40], cache=cache)["logits"]
+            o3 = model(tokens[:, 40:], cache=cache)["logits"]
+            split_fp32 = torch.cat([o1, o2, o3], dim=1)
+        _assert_cached_logits_parity(
+            full_fp32,
+            split_fp32,
+            use_bitlinear=False,
+            label="Multi-chunk prefill (BitLinear QAT disabled)",
+        )
