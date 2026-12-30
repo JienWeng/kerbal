@@ -27,8 +27,9 @@ ROLE_PREFIXES: dict[str, str] = {
     "user": "<|user|>\n",
     "assistant": "<|assistant|>\n",
 }
-TURN_END_MARKER = "<|end|>\n"
+TURN_END_MARKER = "<|eos|>\n"
 IGNORE_INDEX = -100
+DEFAULT_HF_SFT_DATASET = "HuggingFaceTB/smol-smoltalk"
 
 
 def normalize_messages(record: Mapping[str, Any]) -> list[dict[str, str]]:
@@ -150,8 +151,9 @@ def load_sft_records(
     *,
     max_samples: int | None = None,
     split: str = "train",
+    hf_name: str | None = None,
 ) -> list[list[dict[str, str]]]:
-    """Load chat records from local ``.jsonl``, ``smoltalk``, or ``tulu3``."""
+    """Load chat records from local ``.jsonl``, shortcut name, or Hugging Face dataset ID."""
     src_str = str(source)
     p = Path(src_str)
     records: list[list[dict[str, str]]] = []
@@ -168,14 +170,22 @@ def load_sft_records(
                     break
         return records
 
-    dataset_map = {
+    dataset_map: dict[str, tuple[str, str | None]] = {
+        "smol-smoltalk": ("HuggingFaceTB/smol-smoltalk", None),
         "smoltalk": ("HuggingFaceTB/smoltalk", "all"),
         "tulu3": ("allenai/tulu-3-sft-mixture", None),
     }
     key = src_str.lower()
-    if key not in dataset_map:
+    if key in dataset_map:
+        hf_path, default_name = dataset_map[key]
+        resolved_name = hf_name if hf_name is not None else default_name
+    elif "/" in src_str:
+        hf_path = src_str
+        resolved_name = hf_name
+    else:
         raise FileNotFoundError(
-            f"SFT source {source!r} is neither an existing file nor one of {sorted(dataset_map)}."
+            f"SFT source {source!r} is neither an existing file, an HF repo ID, nor one of "
+            f"{sorted(dataset_map)}."
         )
 
     try:
@@ -185,8 +195,7 @@ def load_sft_records(
             f"Loading SFT dataset {source!r} requires the 'datasets' package."
         ) from exc
 
-    hf_path, hf_name = dataset_map[key]
-    ds = load_dataset(hf_path, name=hf_name, split=split, streaming=True)
+    ds = load_dataset(hf_path, name=resolved_name, split=split, streaming=True)
     for row in ds:
         records.append(normalize_messages(row))
         if max_samples is not None and len(records) >= max_samples:
@@ -437,7 +446,30 @@ def build_arg_parser() -> argparse.ArgumentParser:
         description="Run assistant-masked chat/code instruction SFT for Kerbal.",
     )
     parser.add_argument("--config", type=str, required=True, help="Model/train config path.")
-    parser.add_argument("--dataset", type=str, required=True, help="Local JSONL, 'smoltalk', or 'tulu3'.")
+    parser.add_argument(
+        "--dataset",
+        type=str,
+        default=None,
+        help="Local JSONL, shortcut ('smol-smoltalk', 'smoltalk', 'tulu3'), or HF dataset ID.",
+    )
+    parser.add_argument(
+        "--hf-dataset",
+        type=str,
+        default=DEFAULT_HF_SFT_DATASET,
+        help=f"Hugging Face SFT dataset repo ID used when --dataset is omitted (default: {DEFAULT_HF_SFT_DATASET}).",
+    )
+    parser.add_argument(
+        "--split",
+        type=str,
+        default="train",
+        help="Dataset split for Hugging Face SFT datasets (default: train).",
+    )
+    parser.add_argument(
+        "--hf-config",
+        type=str,
+        default=None,
+        help="Optional Hugging Face dataset subset/config name.",
+    )
     parser.add_argument("--checkpoint", type=str, default=None, help="Pretrained .pt checkpoint to load.")
     parser.add_argument("--tokenizer", type=str, default=None, help="Tokenizer path.")
     parser.add_argument("--output-dir", type=str, default="out/sft")
@@ -474,7 +506,13 @@ def main(argv: list[str] | None = None) -> int:
         model.load_state_dict(payload["model"] if isinstance(payload, dict) and "model" in payload else payload)
 
     tokenizer = load_tokenizer(args.tokenizer, vocab_size=int(getattr(model_cfg, "vocab_size", 32000)))
-    records = load_sft_records(args.dataset, max_samples=args.max_samples)
+    source = args.dataset if args.dataset is not None else args.hf_dataset
+    records = load_sft_records(
+        source,
+        max_samples=args.max_samples,
+        split=args.split,
+        hf_name=args.hf_config,
+    )
     dataset = SFTDataset(records, tokenizer, max_seq_len=args.max_seq_len)
     sft_cfg = SFTConfig(
         output_dir=args.output_dir,

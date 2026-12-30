@@ -174,6 +174,9 @@ class FallbackTokenizer:
         self._word_offset = 272
         self._word_buckets = max(1, self.vocab_size - self._word_offset)
 
+    def token_to_id(self, token: str) -> int | None:
+        return self._special_tokens.get(token)
+
     def _hash_token(self, piece: str) -> int:
         digest = hashlib.blake2b(piece.encode("utf-8"), digest_size=4).digest()
         val = int.from_bytes(digest, "little")

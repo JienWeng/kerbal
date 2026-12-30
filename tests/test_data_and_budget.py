@@ -197,7 +197,7 @@ def test_sft_assistant_only_loss_masking(tmp_path: Path) -> None:
         prefix = f"<|{msg['role']}|>\n"
         p_ids = tok.encode(prefix)
         c_ids = tok.encode(msg["content"])
-        e_ids = tok.encode("<|end|>\n")
+        e_ids = tok.encode("<|eos|>\n")
         expected_tokens.extend(p_ids + c_ids + e_ids)
         if msg["role"] == "assistant":
             expected_mask.extend([False] * len(p_ids) + [True] * (len(c_ids) + len(e_ids)))

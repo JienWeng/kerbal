@@ -23,6 +23,7 @@ from kerbal.infer.exporter import (
     unpack_ternary_weights,
     verify_bitbin,
 )
+from kerbal.infer.server import KerbalInferenceServer, create_server
 
 __all__ = [
     "BITBIN_MAGIC",
@@ -32,8 +33,10 @@ __all__ = [
     "EmbDtype",
     "GenerationConfig",
     "KerbalEngine",
+    "KerbalInferenceServer",
     "StandalonePackedTernaryTensor",
     "build_parser",
+    "create_server",
     "dequantize_embedding_int4",
     "dequantize_embedding_int8",
     "dequantize_ternary",
