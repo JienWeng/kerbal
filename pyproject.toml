@@ -1,0 +1,41 @@
+[build-system]
+requires = ["setuptools>=77.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "kerbal"
+version = "0.1.0"
+description = "Scratch 1.58-bit Hybrid Gated DeltaNet + GQA + Double-Sparse ReLU^2 LLM built natively on tritcore"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+dependencies = [
+    "torch>=2.3",
+    "pyyaml>=6.0",
+    "tokenizers>=0.19",
+    "datasets>=2.20",
+    "huggingface_hub>=0.24",
+    # Wave 2 pins the published JienWeng/tritcore v0.2.0 GitHub Release URL/wheel once published.
+    "tritcore>=0.2.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.6",
+]
+
+[project.scripts]
+kerbal = "kerbal.infer.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"

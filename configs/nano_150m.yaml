@@ -1,0 +1,56 @@
+model:
+  name: "nano-150m"
+  vocab_size: 32768
+  d_model: 768
+  n_layers: 12
+  n_heads: 12
+  n_kv_heads: 4
+  head_dim: 64
+  deltanet_ratio: 3
+  deltanet_chunk_size: 64
+  ffn_hidden: 2048
+  max_seq_len: 32768
+  rope_theta: 500000.0
+  rms_norm_eps: 1.0e-6
+  tie_word_embeddings: true
+  use_bitlinear: true
+  bitlinear_group_size: 128
+  relu2_l1_weight: 1.0e-5
+
+train:
+  data_mix:
+    starcoder2: 0.50
+    fineweb_edu: 0.35
+    finemath: 0.15
+  seq_len: 2048
+  micro_batch_size: 4
+  grad_accum_steps: 8
+  muon_lr: 2.0e-2
+  adamw_lr: 3.0e-4
+  weight_decay: 0.01
+  muon_momentum: 0.95
+  muon_ns_steps: 5
+  warmup_steps: 200
+  stable_steps: 4000
+  decay_steps: 800
+  qat_warmup_steps: 100
+  relu2_l1_weight: 1.0e-5
+  grad_clip: 1.0
+  max_steps: 5000
+  max_minutes: 60.0
+  checkpoint_every: 500
+  eval_every: 250
+  out_dir: "out/nano-150m"
+  drive_sync_dir: null
+  seed: 42
+
+infer:
+  checkpoint_path: ""
+  pack_format: "T5_160"
+  runtime_format: "BP2_200"
+  max_seq_len: 32768
+  max_batch_size: 1
+  use_cuda_graph: true
+  temperature: 0.7
+  top_p: 0.9
+  max_new_tokens: 256
