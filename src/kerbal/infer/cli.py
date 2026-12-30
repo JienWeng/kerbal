@@ -1,10 +1,11 @@
-"""Unified Kerbal CLI: chat, bench, export, prepare-data, train, sft, eval, autoresearch."""
+"""Unified Kerbal CLI: chat, serve, bench, export, prepare-data, train, sft, eval, autoresearch."""
 
 from __future__ import annotations
 
 import argparse
 import sys
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from typing import Any
 
 import torch
 
@@ -12,12 +13,25 @@ from kerbal.data.prepare_shards import load_tokenizer
 from kerbal.infer.engine import GenerationConfig, KerbalEngine
 
 
-def _build_chat_prompt(messages: list[dict[str, str]]) -> str:
+def _build_chat_prompt(messages: Sequence[Mapping[str, str]]) -> str:
     parts: list[str] = []
     for msg in messages:
-        parts.append(f"<|{msg['role']}|>\n{msg['content']}<|end|>\n")
+        parts.append(f"<|{msg['role']}|>\n{msg['content']}<|eos|>\n")
     parts.append("<|assistant|>\n")
     return "".join(parts)
+
+
+def _resolve_eos_token_id(tokenizer: Any) -> int | None:
+    """Resolve ``<|eos|>`` token ID via ``token_to_id`` with ``eos_id`` fallback."""
+    if tokenizer is None:
+        return None
+    token_to_id = getattr(tokenizer, "token_to_id", None)
+    if callable(token_to_id):
+        tid = token_to_id("<|eos|>")
+        if tid is not None:
+            return int(tid)
+    eos_id = getattr(tokenizer, "eos_id", None)
+    return None if eos_id is None else int(eos_id)
 
 
 def _cmd_chat(argv: list[str]) -> int:
@@ -68,10 +82,12 @@ def _cmd_chat(argv: list[str]) -> int:
     if args.system:
         history.append({"role": "system", "content": args.system})
 
+    eos_token_id = _resolve_eos_token_id(tokenizer)
     gen_cfg = GenerationConfig(
         max_new_tokens=args.max_new_tokens,
         temperature=args.temperature,
         top_p=args.top_p,
+        eos_token_id=eos_token_id,
         use_cuda_graph=not args.no_cuda_graph,
     )
     print("Kerbal chat ready. Type /reset to clear history or /exit to quit.")
@@ -95,6 +111,8 @@ def _cmd_chat(argv: list[str]) -> int:
         print("assistant> ", end="", flush=True)
         reply_parts: list[str] = []
         for piece in engine.stream_text(prompt, gen_config=gen_cfg):
+            if piece == "<|eos|>":
+                break
             print(piece, end="", flush=True)
             reply_parts.append(piece)
         print()
@@ -109,6 +127,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("chat", add_help=False, help="Interactive chat REPL.")
+    sub.add_parser("serve", add_help=False, help="Local OpenAI + Ollama-compatible HTTP server.")
     sub.add_parser("bench", add_help=False, help="Benchmark .bitbin vs BF16 throughput & energy.")
     sub.add_parser("export", add_help=False, help="Export checkpoint to verified .bitbin.")
     sub.add_parser("prepare-data", add_help=False, help="Build uint16 .bin shards and manifest.")
@@ -128,6 +147,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     cmd, rest = raw_argv[0], raw_argv[1:]
     if cmd == "chat":
         return _cmd_chat(rest)
+    if cmd == "serve":
+        from kerbal.infer.server import main as sub_main
+
+        return sub_main(rest)
     if cmd == "prepare-data":
         from kerbal.data.prepare_shards import main as sub_main
 
