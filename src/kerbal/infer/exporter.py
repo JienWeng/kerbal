@@ -40,6 +40,32 @@ _FIXED_HEADER_STRUCT = struct.Struct("<4sIIQQ")
 _SHA256_LEN = 32
 
 TernaryFormat = Literal["T5_160", "BP2_200"]
+EmbDtype = Literal["bf16", "int8", "int4", "bfloat16", "float16", "float32"]
+
+_EMB_DTYPE_ALIASES: dict[str, str] = {
+    "bf16": "bf16",
+    "bfloat16": "bf16",
+    "float16": "float16",
+    "fp16": "float16",
+    "float32": "float32",
+    "fp32": "float32",
+    "int8": "int8",
+    "int4": "int4",
+}
+
+_EMB_DTYPE_TO_TORCH: dict[str, torch.dtype] = {
+    "bf16": torch.bfloat16,
+    "float16": torch.float16,
+    "float32": torch.float32,
+}
+
+_EMBEDDING_TENSOR_NAMES = frozenset({
+    "embed_tokens.weight",
+    "tok_emb.weight",
+    "tok_embeddings.weight",
+    "wte.weight",
+    "embed",
+})
 
 
 class BitBinIntegrityError(ValueError):
@@ -412,6 +438,103 @@ def dequantize_ternary(packed: Any, dtype: torch.dtype = torch.float32) -> Tenso
     return (w_q * expanded).to(dtype=dtype)
 
 
+def _normalize_emb_dtype(emb_dtype: str | None, dense_dtype: str) -> str:
+    raw = dense_dtype if emb_dtype is None else emb_dtype
+    key = str(raw).strip().lower()
+    if key not in _EMB_DTYPE_ALIASES:
+        raise ValueError(
+            f"Unsupported emb_dtype: {raw!r} (expected one of bf16, int8, int4, float16, float32)."
+        )
+    return _EMB_DTYPE_ALIASES[key]
+
+
+def _is_embedding_tensor_path(path_name: str, tensor: Tensor) -> bool:
+    if tensor.ndim != 2:
+        return False
+    if path_name in _EMBEDDING_TENSOR_NAMES:
+        return True
+    return any(
+        path_name.endswith("." + suffix)
+        for suffix in ("embed_tokens.weight", "tok_emb.weight", "tok_embeddings.weight", "wte.weight")
+    )
+
+
+def quantize_embedding_int8(w: Tensor, eps: float = 1e-8) -> tuple[Tensor, Tensor]:
+    """Quantize a 2D embedding matrix to per-row symmetric INT8 ``[-127, 127]`` + FP16 scales."""
+    if w.ndim != 2:
+        raise ValueError(f"Expected 2D embedding tensor, got shape {tuple(w.shape)}")
+    wf = w.detach().float()
+    max_abs = wf.abs().amax(dim=-1, keepdim=True)
+    scales_fp16 = (max_abs / 127.0).clamp(min=eps).to(torch.float16)
+    effective_scale = scales_fp16.float().clamp(min=eps)
+    q = torch.where(
+        max_abs > 0,
+        (wf / effective_scale).round().clamp(-127.0, 127.0),
+        torch.zeros_like(wf),
+    ).to(torch.int8)
+    return q.contiguous(), scales_fp16.contiguous()
+
+
+def dequantize_embedding_int8(
+    q_int8: Tensor,
+    scales: Tensor,
+    dtype: torch.dtype = torch.float32,
+) -> Tensor:
+    """Dequantize per-row symmetric INT8 embedding weights into a floating tensor."""
+    return (q_int8.float() * scales.float()).to(dtype=dtype)
+
+
+def quantize_embedding_int4(
+    w: Tensor,
+    group_size: int = 64,
+    eps: float = 1e-8,
+) -> tuple[Tensor, Tensor]:
+    """Quantize a 2D embedding matrix to group-wise symmetric INT4 ``[-7, 7]`` packed 2/uint8."""
+    if w.ndim != 2:
+        raise ValueError(f"Expected 2D embedding tensor, got shape {tuple(w.shape)}")
+    if group_size <= 0:
+        raise ValueError(f"group_size must be positive, got {group_size}")
+    v, d = int(w.shape[0]), int(w.shape[1])
+    wf = w.detach().float()
+    num_groups = math.ceil(d / group_size)
+    d_pad = num_groups * group_size
+    w_pad = F.pad(wf, (0, d_pad - d), value=0.0) if d_pad > d else wf
+    w_grouped = w_pad.view(v, num_groups, group_size)
+    max_abs = w_grouped.abs().amax(dim=-1)
+    scales_fp16 = (max_abs / 7.0).clamp(min=eps).to(torch.float16)
+    effective_scale = scales_fp16.float().clamp(min=eps)
+    q_grouped = torch.where(
+        max_abs.unsqueeze(-1) > 0,
+        (w_grouped / effective_scale.unsqueeze(-1)).round().clamp(-7.0, 7.0),
+        torch.zeros_like(w_grouped),
+    ).to(torch.int8)
+    q = q_grouped.view(v, d_pad)[:, :d]
+
+    if d % 2 != 0:
+        q = F.pad(q, (0, 1), value=0)
+    u = (q + 8).to(torch.uint8)
+    low = u[:, 0::2] & 0x0F
+    high = (u[:, 1::2] & 0x0F) << 4
+    packed = (low | high).contiguous()
+    return packed, scales_fp16.contiguous()
+
+
+def dequantize_embedding_int4(
+    packed_u8: Tensor,
+    scales: Tensor,
+    orig_shape: tuple[int, int],
+    group_size: int = 64,
+    dtype: torch.dtype = torch.float32,
+) -> Tensor:
+    """Unpack and dequantize group-wise symmetric INT4 embedding weights."""
+    v, d = int(orig_shape[0]), int(orig_shape[1])
+    low = (packed_u8 & 0x0F).to(torch.int8) - 8
+    high = ((packed_u8 >> 4) & 0x0F).to(torch.int8) - 8
+    q = torch.stack([low, high], dim=-1).reshape(v, -1)[:, :d]
+    expanded_scales = scales.float().repeat_interleave(int(group_size), dim=-1)[:, :d]
+    return (q.float() * expanded_scales).to(dtype=dtype)
+
+
 @dataclass
 class BitBinHeader:
     """Parsed metadata header returned by :func:`verify_bitbin` and :func:`export_bitbin`."""
@@ -425,6 +548,8 @@ class BitBinHeader:
     tensors: list[dict[str, Any]]
     sha256: str
     total_bytes: int
+    emb_dtype: str | None = None
+    emb_group_size: int | None = None
 
 
 def _tensor_to_bytes(t: Tensor) -> bytes:
@@ -488,6 +613,8 @@ def export_bitbin(
     model_config: dict[str, Any] | None = None,
     tokenizer_meta: dict[str, Any] | None = None,
     dense_dtype: str = "float16",
+    emb_dtype: str | None = None,
+    emb_group_size: int = 64,
     extra_metadata: dict[str, Any] | None = None,
 ) -> BitBinHeader:
     """Export a model, checkpoint path, or state dict to a SHA-256-verified ``.bitbin`` file."""
@@ -496,6 +623,10 @@ def export_bitbin(
     if dense_dtype not in _NAME_TO_DTYPE:
         raise ValueError(f"Unsupported dense_dtype: {dense_dtype!r}")
     target_dense_dtype = _NAME_TO_DTYPE[dense_dtype]
+    resolved_emb_dtype = _normalize_emb_dtype(emb_dtype, dense_dtype)
+    if resolved_emb_dtype == "int4" and emb_group_size <= 0:
+        raise ValueError(f"emb_group_size must be positive for int4 embeddings, got {emb_group_size}")
+    header_emb_group_size: int | None = int(emb_group_size) if resolved_emb_dtype == "int4" else None
 
     inferred_cfg: dict[str, Any] = {}
     if isinstance(source, nn.Module):
@@ -614,7 +745,53 @@ def export_bitbin(
 
         if isinstance(node, Tensor):
             t_cpu = node.detach().cpu().contiguous()
-            if t_cpu.is_floating_point() and target_dense_dtype.is_floating_point:
+            if t_cpu.is_floating_point() and _is_embedding_tensor_path(path_name, t_cpu):
+                if resolved_emb_dtype == "int8":
+                    q_int8, scales_fp16 = quantize_embedding_int8(t_cpu)
+                    data_id = _append_bytes(
+                        f"{path_name}.__emb_q__",
+                        _tensor_to_bytes(q_int8),
+                        "int8",
+                        list(q_int8.shape),
+                    )
+                    scales_id = _append_bytes(
+                        f"{path_name}.__emb_scales__",
+                        _tensor_to_bytes(scales_fp16),
+                        "float16",
+                        list(scales_fp16.shape),
+                    )
+                    return {
+                        "__quantized_embedding__": True,
+                        "emb_dtype": "int8",
+                        "orig_shape": list(t_cpu.shape),
+                        "group_size": None,
+                        "data_ref": data_id,
+                        "scales_ref": scales_id,
+                    }
+                if resolved_emb_dtype == "int4":
+                    packed_u8, scales_fp16 = quantize_embedding_int4(t_cpu, group_size=emb_group_size)
+                    data_id = _append_bytes(
+                        f"{path_name}.__emb_q__",
+                        _tensor_to_bytes(packed_u8),
+                        "uint8",
+                        list(packed_u8.shape),
+                    )
+                    scales_id = _append_bytes(
+                        f"{path_name}.__emb_scales__",
+                        _tensor_to_bytes(scales_fp16),
+                        "float16",
+                        list(scales_fp16.shape),
+                    )
+                    return {
+                        "__quantized_embedding__": True,
+                        "emb_dtype": "int4",
+                        "orig_shape": list(t_cpu.shape),
+                        "group_size": int(emb_group_size),
+                        "data_ref": data_id,
+                        "scales_ref": scales_id,
+                    }
+                t_cpu = t_cpu.to(_EMB_DTYPE_TO_TORCH[resolved_emb_dtype])
+            elif t_cpu.is_floating_point() and target_dense_dtype.is_floating_point:
                 t_cpu = t_cpu.to(target_dense_dtype)
             dname = _DTYPE_TO_NAME.get(t_cpu.dtype)
             if dname is None:
@@ -636,6 +813,8 @@ def export_bitbin(
     header_dict: dict[str, Any] = {
         "format_version": BITBIN_VERSION,
         "storage_format": fmt,
+        "emb_dtype": resolved_emb_dtype,
+        "emb_group_size": header_emb_group_size,
         "model_config": merged_cfg,
         "tokenizer_meta": dict(tokenizer_meta or {}),
         "extra_metadata": dict(extra_metadata or {}),
@@ -672,6 +851,8 @@ def export_bitbin(
         tensors=tensor_entries,
         sha256=digest.hex(),
         total_bytes=len(full_bytes),
+        emb_dtype=resolved_emb_dtype,
+        emb_group_size=header_emb_group_size,
     )
 
 
@@ -738,6 +919,10 @@ def _read_and_verify_raw(path: str | Path) -> tuple[BitBinHeader, memoryview]:
         tensors=list(tensors),
         sha256=actual_digest.hex(),
         total_bytes=len(raw),
+        emb_dtype=None if header_dict.get("emb_dtype") is None else str(header_dict["emb_dtype"]),
+        emb_group_size=(
+            None if header_dict.get("emb_group_size") is None else int(header_dict["emb_group_size"])
+        ),
     )
     return header, payload_view
 
@@ -776,6 +961,10 @@ def load_bitbin(
             tensors=list(header_dict.get("tensors", [])),
             sha256="",
             total_bytes=len(raw),
+            emb_dtype=None if header_dict.get("emb_dtype") is None else str(header_dict["emb_dtype"]),
+            emb_group_size=(
+                None if header_dict.get("emb_group_size") is None else int(header_dict["emb_group_size"])
+            ),
         )
 
     def _load_tensor(ref_id: int) -> Tensor:
@@ -824,6 +1013,19 @@ def load_bitbin(
                 if runtime_format is not None and packed.fmt != runtime_format:
                     packed = transcode_packed(packed, runtime_format).to(target_device)
                 return packed
+            if node.get("__quantized_embedding__"):
+                emb_fmt = str(node["emb_dtype"])
+                orig_shape = (int(node["orig_shape"][0]), int(node["orig_shape"][1]))
+                q_data = _load_tensor(int(node["data_ref"]))
+                scales = _load_tensor(int(node["scales_ref"]))
+                if emb_fmt == "int8":
+                    return dequantize_embedding_int8(q_data, scales, dtype=torch.float32)
+                if emb_fmt == "int4":
+                    group_size = int(node["group_size"])
+                    return dequantize_embedding_int4(
+                        q_data, scales, orig_shape=orig_shape, group_size=group_size, dtype=torch.float32
+                    )
+                raise BitBinIntegrityError(f"Unsupported quantized embedding dtype: {emb_fmt!r}")
             if "__tensor_ref__" in node:
                 return _load_tensor(int(node["__tensor_ref__"]))
             return {k: _decode_node(v) for k, v in node.items()}
@@ -874,6 +1076,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--output", type=str, required=True, help="Output .bitbin file path.")
     parser.add_argument("--format", type=str, default="T5_160", choices=("T5_160", "BP2_200"))
     parser.add_argument("--dense-dtype", type=str, default="float16", choices=("float16", "bfloat16", "float32"))
+    parser.add_argument(
+        "--emb-dtype",
+        type=str,
+        default="bf16",
+        choices=("bf16", "int8", "int4"),
+        help="Storage dtype for tied token embeddings (default: bf16).",
+    )
     parser.add_argument("--verify", action="store_true", help="Verify exported .bitbin after write.")
     return parser
 
@@ -886,6 +1095,7 @@ def main(argv: list[str] | None = None) -> int:
         args.output,
         fmt=args.format,  # type: ignore[arg-type]
         dense_dtype=args.dense_dtype,
+        emb_dtype=args.emb_dtype,
     )
     if args.verify:
         header = verify_bitbin(args.output)
@@ -894,6 +1104,8 @@ def main(argv: list[str] | None = None) -> int:
             {
                 "output": args.output,
                 "storage_format": header.storage_format,
+                "emb_dtype": header.emb_dtype,
+                "emb_group_size": header.emb_group_size,
                 "total_bytes": header.total_bytes,
                 "num_tensors": len(header.tensors),
                 "sha256": header.sha256,
