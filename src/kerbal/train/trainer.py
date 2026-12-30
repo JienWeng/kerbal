@@ -1,0 +1,681 @@
+"""BF16 / FP32-master QAT pre-training loop with Muon+AdamW, WSD, and BudgetGuard."""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import json
+import math
+import os
+import random
+import time
+from collections.abc import Iterable
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch import Tensor
+
+from kerbal.data.dataloader import ShardDataLoader
+from kerbal.train.budget_guard import BudgetConfig, BudgetGuard, sync_to_drive
+from kerbal.train.muon import MuonAdamW
+from kerbal.train.scheduler import WSDScheduleConfig, WSDScheduler
+
+
+def _quantize_ternary_absmean_local(w: Tensor, eps: float = 1e-5) -> Tensor:
+    wf = w.detach().float()
+    if wf.ndim == 2:
+        gamma = wf.abs().mean(dim=-1, keepdim=True).clamp(min=eps)
+    else:
+        gamma = wf.abs().mean().clamp(min=eps)
+    return (wf / gamma).round().clamp(-1.0, 1.0).to(torch.int8)
+
+
+def _iter_tracked_linears(model: nn.Module) -> list[tuple[str, nn.Module]]:
+    iter_fn = getattr(model, "iter_bitlinear_modules", None)
+    if callable(iter_fn):
+        mods = list(iter_fn())
+        if mods:
+            return mods
+    found: list[tuple[str, nn.Module]] = []
+    for name, mod in model.named_modules():
+        if isinstance(mod, nn.Linear) and "lm_head" not in name.lower():
+            found.append((name, mod))
+    return found
+
+
+def _read_nvml_power_watts(device_index: int = 0) -> float | None:
+    try:
+        import pynvml  # type: ignore[import-not-found]
+
+        pynvml.nvmlInit()
+        handle = pynvml.nvmlDeviceGetHandleByIndex(device_index)
+        mw = float(pynvml.nvmlDeviceGetPowerUsage(handle))
+        return mw / 1000.0
+    except Exception:
+        return None
+
+
+class LiveVitals:
+    """Tracks ternary dead-trit ratio, entropy, flip rate, sparsity, throughput, and VRAM/power."""
+
+    def __init__(self, model: nn.Module, *, device: torch.device | None = None) -> None:
+        self.model = model
+        self.device = device
+        self._prev_ternary: dict[str, Tensor] = {}
+        self._tritcore_tracker: Any | None = None
+        self._try_attach_tritcore(model)
+
+    def _try_attach_tritcore(self, model: nn.Module) -> None:
+        try:
+            from tritcore.diagnostics import TernaryVitalsTracker  # type: ignore[import-not-found]
+            from tritcore.nn.bitlinear import BitLinear  # type: ignore[import-not-found]
+
+            if any(isinstance(m, BitLinear) for m in model.modules()):
+                tracker = TernaryVitalsTracker()
+                tracker.attach(model)
+                self._tritcore_tracker = tracker
+        except Exception:
+            self._tritcore_tracker = None
+
+    @torch.no_grad()
+    def snapshot(
+        self,
+        *,
+        step: int,
+        tokens_per_sec: float = 0.0,
+        relu2_sparsity: float | None = None,
+    ) -> dict[str, Any]:
+        dead_ratios: list[float] = []
+        entropies: list[float] = []
+        flip_rates: list[float] = []
+
+        for name, mod in _iter_tracked_linears(self.model):
+            w = getattr(mod, "weight", None)
+            if not isinstance(w, Tensor) or w.numel() == 0:
+                continue
+            get_tw = getattr(mod, "get_ternary_weights", None)
+            if callable(get_tw):
+                w_q = get_tw()[0].detach().to(torch.int8).cpu()
+            else:
+                w_q = _quantize_ternary_absmean_local(w).cpu()
+
+            total = float(w_q.numel())
+            c_neg = float((w_q == -1).sum().item())
+            c_zero = float((w_q == 0).sum().item())
+            c_pos = float((w_q == 1).sum().item())
+            dead_ratios.append(c_zero / total)
+
+            entropy = 0.0
+            for count in (c_neg, c_zero, c_pos):
+                if count > 0.0:
+                    p = count / total
+                    entropy -= p * math.log2(p)
+            entropies.append(entropy)
+
+            prev = self._prev_ternary.get(name)
+            if prev is not None and prev.shape == w_q.shape:
+                flip_rates.append(float(w_q.ne(prev).float().mean().item()))
+            self._prev_ternary[name] = w_q.clone()
+
+        vram_mb = 0.0
+        power_watts: float | None = None
+        mj_per_token: float | None = None
+        if self.device is not None and self.device.type == "cuda" and torch.cuda.is_available():
+            vram_mb = float(torch.cuda.max_memory_allocated(self.device)) / (1024.0 * 1024.0)
+            power_watts = _read_nvml_power_watts(self.device.index or 0)
+            if power_watts is not None and tokens_per_sec > 0.0:
+                mj_per_token = (power_watts * 1000.0) / tokens_per_sec
+
+        metrics: dict[str, Any] = {
+            "step": int(step),
+            "dead_trit_ratio": float(np.mean(dead_ratios)) if dead_ratios else 0.0,
+            "weight_entropy": float(np.mean(entropies)) if entropies else 0.0,
+            "flip_rate": float(np.mean(flip_rates)) if flip_rates else 0.0,
+            "relu2_sparsity": None if relu2_sparsity is None else float(relu2_sparsity),
+            "tokens_per_sec": float(tokens_per_sec),
+            "vram_mb": vram_mb,
+            "power_watts": power_watts,
+            "mj_per_token": mj_per_token,
+        }
+
+        if self._tritcore_tracker is not None:
+            try:
+                snap = self._tritcore_tracker.step()
+                metrics["tritcore_mean_flip_rate"] = float(snap.mean_flip_rate)
+                metrics["tritcore_mean_zero_pct"] = float(snap.mean_zero_weight_pct)
+            except Exception:
+                pass
+
+        return metrics
+
+    def close(self) -> None:
+        if self._tritcore_tracker is not None:
+            try:
+                self._tritcore_tracker.detach()
+            except Exception:
+                pass
+            self._tritcore_tracker = None
+
+
+@dataclass
+class PretrainConfig:
+    """Training hyperparameters and runtime configuration for ``KerbalTrainer``."""
+
+    output_dir: str = "out/pretrain"
+    total_steps: int = 1000
+    warmup_steps: int = 50
+    decay_steps: int = 100
+    min_lr_ratio: float = 0.0
+    decay_type: str = "cosine"
+    muon_lr: float = 0.02
+    adamw_lr: float = 3e-4
+    muon_momentum: float = 0.95
+    muon_nesterov: bool = True
+    muon_ns_steps: int = 5
+    muon_ns_bf16: bool | None = None
+    muon_weight_decay: float = 0.01
+    adamw_betas: tuple[float, float] = (0.9, 0.95)
+    adamw_eps: float = 1e-8
+    adamw_weight_decay: float = 0.01
+    qat_warmup_steps: int = 0
+    l1_target_weight: float = 1e-4
+    l1_warmup_start_step: int = 0
+    l1_ramp_steps: int = 0
+    batch_size: int = 8
+    seq_len: int = 2048
+    grad_accum_steps: int = 1
+    grad_clip_norm: float = 1.0
+    mixed_precision: str = "bf16"
+    device: str = "auto"
+    log_interval: int = 10
+    eval_interval: int = 100
+    eval_max_batches: int = 16
+    save_interval: int = 250
+    seed: int = 42
+    max_steps: int | None = None
+    max_minutes: float | None = None
+    max_cu: float | None = None
+    cu_per_hour: float = 1.96
+    colab_unassign_on_exit: bool = False
+    drive_sync_dir: str | None = None
+    data_mix: dict[str, float] = field(
+        default_factory=lambda: {"starcoder2": 0.50, "fineweb_edu": 0.35, "finemath": 0.15}
+    )
+
+    @classmethod
+    def from_train_config(cls, train_cfg: Any, **overrides: Any) -> "PretrainConfig":
+        """Build ``PretrainConfig`` from a sibling ``kerbal.config.TrainConfig`` instance."""
+        values: dict[str, Any] = {}
+        for fld in cls.__dataclass_fields__:
+            if hasattr(train_cfg, fld):
+                values[fld] = getattr(train_cfg, fld)
+        values.update(overrides)
+        return cls(**values)
+
+
+def resolve_device(device_spec: str) -> torch.device:
+    if device_spec != "auto":
+        return torch.device(device_spec)
+    if torch.cuda.is_available():
+        return torch.device("cuda")
+    if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+        return torch.device("mps")
+    return torch.device("cpu")
+
+
+def set_global_seed(seed: int) -> None:
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+
+def _capture_rng_state() -> dict[str, Any]:
+    state: dict[str, Any] = {
+        "python": random.getstate(),
+        "numpy": np.random.get_state(),
+        "torch": torch.get_rng_state(),
+    }
+    if torch.cuda.is_available():
+        state["cuda"] = torch.cuda.get_rng_state_all()
+    return state
+
+
+def _restore_rng_state(state: dict[str, Any]) -> None:
+    if "python" in state:
+        random.setstate(state["python"])
+    if "numpy" in state:
+        np.random.set_state(state["numpy"])
+    if "torch" in state:
+        torch.set_rng_state(state["torch"])
+    if "cuda" in state and torch.cuda.is_available():
+        torch.cuda.set_rng_state_all(state["cuda"])
+
+
+def _atomic_torch_save(payload: dict[str, Any], target_path: Path) -> Path:
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = target_path.with_suffix(target_path.suffix + ".tmp")
+    torch.save(payload, tmp_path)
+    os.replace(tmp_path, target_path)
+    return target_path
+
+
+def _extract_loss_and_aux(
+    output: Any,
+    labels: Tensor,
+) -> tuple[Tensor, Tensor | None, float | None]:
+    if isinstance(output, dict):
+        logits = output.get("logits")
+        loss = output.get("loss")
+        if loss is None:
+            if logits is None:
+                raise ValueError("Model output dict must contain 'loss' or 'logits'.")
+            loss = F.cross_entropy(logits.reshape(-1, logits.size(-1)).float(), labels.reshape(-1))
+        aux_l1 = output.get("aux_l1_loss")
+        sparsity_val = output.get("sparsity")
+        sparsity = (
+            float(sparsity_val.detach().item())
+            if isinstance(sparsity_val, Tensor)
+            else (None if sparsity_val is None else float(sparsity_val))
+        )
+        return loss, aux_l1 if isinstance(aux_l1, Tensor) else None, sparsity
+    if isinstance(output, Tensor):
+        loss = F.cross_entropy(output.reshape(-1, output.size(-1)).float(), labels.reshape(-1))
+        return loss, None, None
+    raise TypeError(f"Unsupported model forward output type: {type(output).__name__}")
+
+
+def _autocast_ctx(device: torch.device, mixed_precision: str) -> Any:
+    if mixed_precision == "bf16" and device.type in ("cuda", "cpu"):
+        return torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16)
+    return contextlib.nullcontext()
+
+
+class KerbalTrainer:
+    """QAT pre-training trainer with atomic checkpointing and BudgetGuard."""
+
+    def __init__(
+        self,
+        model: nn.Module,
+        train_loader: Any,
+        config: PretrainConfig,
+        *,
+        val_loader: Any | None = None,
+        optimizer: MuonAdamW | None = None,
+        scheduler: WSDScheduler | None = None,
+        budget_config: BudgetConfig | None = None,
+        model_config_dict: dict[str, Any] | None = None,
+        clock: Any | None = None,
+    ) -> None:
+        self.config = config
+        self.device = resolve_device(config.device)
+        set_global_seed(config.seed)
+
+        self.model = model.to(self.device)
+        self.train_loader = train_loader
+        self.val_loader = val_loader
+        self.model_config_dict = model_config_dict or {}
+
+        self.output_dir = Path(config.output_dir)
+        self.output_dir.mkdir(parents=True, exist_ok=True)
+        self.metrics_path = self.output_dir / "metrics.jsonl"
+
+        self.optimizer = optimizer or MuonAdamW.from_model(
+            self.model,
+            muon_lr=config.muon_lr,
+            adamw_lr=config.adamw_lr,
+            muon_momentum=config.muon_momentum,
+            muon_nesterov=config.muon_nesterov,
+            muon_ns_steps=config.muon_ns_steps,
+            muon_ns_bf16=config.muon_ns_bf16,
+            muon_weight_decay=config.muon_weight_decay,
+            adamw_betas=config.adamw_betas,
+            adamw_eps=config.adamw_eps,
+            adamw_weight_decay=config.adamw_weight_decay,
+        )
+
+        self.scheduler = scheduler or WSDScheduler(
+            WSDScheduleConfig(
+                total_steps=config.total_steps,
+                warmup_steps=config.warmup_steps,
+                decay_steps=config.decay_steps,
+                min_lr_ratio=config.min_lr_ratio,
+                decay_type="cosine" if config.decay_type not in ("cosine", "linear") else config.decay_type,  # type: ignore[arg-type]
+                qat_warmup_steps=config.qat_warmup_steps,
+                l1_target_weight=config.l1_target_weight,
+                l1_warmup_start_step=config.l1_warmup_start_step,
+                l1_ramp_steps=config.l1_ramp_steps,
+            )
+        )
+
+        self.step = 0
+        self.tokens_seen = 0
+        self.best_val_loss = float("inf")
+        self.last_train_loss: float | None = None
+        self.last_sparsity: float | None = None
+        self.vitals = LiveVitals(self.model, device=self.device)
+
+        b_cfg = budget_config or BudgetConfig(
+            max_steps=config.max_steps if config.max_steps is not None else config.total_steps,
+            max_minutes=config.max_minutes,
+            max_cu=config.max_cu,
+            cu_per_hour=config.cu_per_hour,
+            colab_unassign_on_exit=config.colab_unassign_on_exit,
+            drive_sync_dir=config.drive_sync_dir,
+        )
+        guard_kwargs: dict[str, Any] = {
+            "on_save_checkpoint": lambda reason: self.save_checkpoint(f"stop_step_{self.step}", reason=reason),
+        }
+        if clock is not None:
+            guard_kwargs["clock"] = clock
+        self.budget_guard = BudgetGuard(b_cfg, **guard_kwargs)
+
+    def _call_model(self, input_ids: Tensor, labels: Tensor) -> Any:
+        try:
+            return self.model(input_ids, labels=labels, return_aux=True)
+        except TypeError:
+            return self.model(input_ids)
+
+    @torch.no_grad()
+    def evaluate(self, val_loader: Any | None = None, max_batches: int | None = None) -> dict[str, float]:
+        loader = self.val_loader if val_loader is None else val_loader
+        if loader is None:
+            return {"val_loss": float("nan"), "val_ppl": float("nan"), "num_batches": 0.0}
+
+        limit = self.config.eval_max_batches if max_batches is None else max_batches
+        was_training = self.model.training
+        self.model.eval()
+        if hasattr(loader, "reset"):
+            loader.reset()
+
+        total_loss = 0.0
+        total_tokens = 0
+        batches = 0
+        try:
+            for input_ids, labels in loader:
+                if batches >= limit:
+                    break
+                input_ids = input_ids.to(self.device)
+                labels = labels.to(self.device)
+                with _autocast_ctx(self.device, self.config.mixed_precision):
+                    out = self._call_model(input_ids, labels)
+                loss, _aux, _sp = _extract_loss_and_aux(out, labels)
+                valid = int((labels != -100).sum().item())
+                if valid > 0:
+                    total_loss += float(loss.detach().item()) * valid
+                    total_tokens += valid
+                batches += 1
+        finally:
+            if was_training:
+                self.model.train()
+
+        if total_tokens == 0:
+            return {"val_loss": float("nan"), "val_ppl": float("nan"), "num_batches": float(batches)}
+        mean_loss = total_loss / float(total_tokens)
+        ppl = math.exp(min(20.0, mean_loss))
+        return {
+            "val_loss": mean_loss,
+            "val_ppl": ppl,
+            "num_batches": float(batches),
+        }
+
+    def save_checkpoint(self, tag: str = "latest", *, reason: str | None = None) -> Path:
+        ckpt_dir = self.output_dir / "checkpoints"
+        ckpt_dir.mkdir(parents=True, exist_ok=True)
+        path = ckpt_dir / f"{tag}.pt"
+
+        payload: dict[str, Any] = {
+            "step": self.step,
+            "tokens_seen": self.tokens_seen,
+            "best_val_loss": self.best_val_loss,
+            "stop_reason": reason,
+            "model": self.model.state_dict(),
+            "optimizer": self.optimizer.state_dict(),
+            "scheduler": self.scheduler.state_dict(),
+            "dataloader": self.train_loader.state_dict() if hasattr(self.train_loader, "state_dict") else None,
+            "model_config": self.model_config_dict,
+            "train_config": asdict(self.config),
+            "rng_state": _capture_rng_state(),
+        }
+        saved = _atomic_torch_save(payload, path)
+        latest = _atomic_torch_save(payload, ckpt_dir / "latest.pt")
+        if self.config.drive_sync_dir:
+            sync_to_drive(latest, self.config.drive_sync_dir)
+        return saved
+
+    def load_checkpoint(self, path: str | Path) -> dict[str, Any]:
+        payload = torch.load(Path(path), map_location=self.device, weights_only=False)
+        self.model.load_state_dict(payload["model"])
+        self.optimizer.load_state_dict(payload["optimizer"])
+        if payload.get("scheduler") is not None:
+            self.scheduler.load_state_dict(payload["scheduler"])
+        if payload.get("dataloader") is not None and hasattr(self.train_loader, "load_state_dict"):
+            self.train_loader.load_state_dict(payload["dataloader"])
+        self.step = int(payload.get("step", 0))
+        self.tokens_seen = int(payload.get("tokens_seen", 0))
+        self.best_val_loss = float(payload.get("best_val_loss", float("inf")))
+        if payload.get("rng_state") is not None:
+            _restore_rng_state(payload["rng_state"])
+        return payload
+
+    def _log_metrics(self, record: dict[str, Any]) -> None:
+        with self.metrics_path.open("a") as fh:
+            fh.write(json.dumps(record, sort_keys=True) + "\n")
+
+    def train(self) -> dict[str, Any]:
+        """Run QAT pre-training loop under ``BudgetGuard`` until completion or budget limit."""
+        self.model.train()
+        stop_reason = "completed"
+        train_start = time.monotonic()
+        last_val_metrics: dict[str, float] = {}
+
+        with self.budget_guard:
+            try:
+                while True:
+                    check = self.budget_guard.check(self.step)
+                    if check.should_stop:
+                        stop_reason = check.reason or "budget_exhausted"
+                        self.budget_guard.trigger_graceful_stop(stop_reason)
+                        break
+
+                    sched_state = self.scheduler.apply(self.optimizer, self.step)
+                    set_qat = getattr(self.model, "set_qat_factor", None)
+                    if callable(set_qat):
+                        set_qat(sched_state.qat_factor)
+
+                    self.optimizer.zero_grad(set_to_none=True)
+                    step_start = time.monotonic()
+                    accum_loss = 0.0
+                    accum_tokens = 0
+                    sparsities: list[float] = []
+
+                    for _micro in range(self.config.grad_accum_steps):
+                        input_ids, labels = next(self.train_loader)
+                        input_ids = input_ids.to(self.device)
+                        labels = labels.to(self.device)
+                        with _autocast_ctx(self.device, self.config.mixed_precision):
+                            out = self._call_model(input_ids, labels)
+                            ce_loss, aux_l1, sp = _extract_loss_and_aux(out, labels)
+                            total_loss = ce_loss
+                            if aux_l1 is not None and sched_state.l1_weight > 0.0:
+                                total_loss = total_loss + sched_state.l1_weight * aux_l1
+                            scaled_loss = total_loss / float(self.config.grad_accum_steps)
+                        scaled_loss.backward()
+
+                        accum_loss += float(ce_loss.detach().item()) / float(self.config.grad_accum_steps)
+                        accum_tokens += int(labels.numel())
+                        if sp is not None:
+                            sparsities.append(sp)
+
+                    if self.config.grad_clip_norm > 0.0:
+                        torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.config.grad_clip_norm)
+
+                    self.optimizer.step()
+                    self.step += 1
+                    self.tokens_seen += accum_tokens
+                    self.last_train_loss = accum_loss
+                    self.last_sparsity = float(np.mean(sparsities)) if sparsities else None
+
+                    step_dt = max(1e-9, time.monotonic() - step_start)
+                    tok_per_sec = float(accum_tokens) / step_dt
+
+                    if self.step == 1 or self.step % self.config.log_interval == 0:
+                        vitals = self.vitals.snapshot(
+                            step=self.step,
+                            tokens_per_sec=tok_per_sec,
+                            relu2_sparsity=self.last_sparsity,
+                        )
+                        rec = {
+                            "type": "train",
+                            "step": self.step,
+                            "phase": sched_state.phase,
+                            "lr_mult": sched_state.lr_mult,
+                            "qat_factor": sched_state.qat_factor,
+                            "l1_weight": sched_state.l1_weight,
+                            "loss": accum_loss,
+                            "tokens_seen": self.tokens_seen,
+                            **vitals,
+                        }
+                        self._log_metrics(rec)
+
+                    if self.val_loader is not None and self.step % self.config.eval_interval == 0:
+                        val_metrics = self.evaluate()
+                        last_val_metrics = val_metrics
+                        val_loss = val_metrics["val_loss"]
+                        if not math.isnan(val_loss) and val_loss < self.best_val_loss:
+                            self.best_val_loss = val_loss
+                            self.save_checkpoint("best", reason="new_best_val")
+                        self._log_metrics({"type": "val", "step": self.step, **val_metrics})
+
+                    if self.config.save_interval > 0 and self.step % self.config.save_interval == 0:
+                        self.save_checkpoint(f"step_{self.step:06d}", reason="periodic")
+            finally:
+                self.vitals.close()
+
+        elapsed = max(1e-9, time.monotonic() - train_start)
+        if not last_val_metrics and self.val_loader is not None:
+            last_val_metrics = self.evaluate()
+            if not math.isnan(last_val_metrics["val_loss"]) and last_val_metrics["val_loss"] < self.best_val_loss:
+                self.best_val_loss = last_val_metrics["val_loss"]
+
+        return {
+            "stop_reason": stop_reason,
+            "steps_completed": self.step,
+            "tokens_seen": self.tokens_seen,
+            "elapsed_seconds": elapsed,
+            "estimated_cu": self.budget_guard.estimated_cu(elapsed),
+            "tokens_per_sec": float(self.tokens_seen) / elapsed,
+            "train_loss": self.last_train_loss,
+            "val_loss": last_val_metrics.get("val_loss", float("nan")),
+            "val_ppl": last_val_metrics.get("val_ppl", float("nan")),
+            "best_val_loss": self.best_val_loss,
+            "mean_sparsity": self.last_sparsity,
+        }
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="kerbal-train",
+        description="Run Kerbal Muon+AdamW WSD QAT pre-training with BudgetGuard.",
+    )
+    parser.add_argument("--config", type=str, default=None, help="Path to YAML/JSON config.")
+    parser.add_argument("--data-dir", type=str, required=True, help="Directory with shard manifest.json.")
+    parser.add_argument("--output-dir", type=str, default="out/pretrain", help="Output directory.")
+    parser.add_argument("--total-steps", type=int, default=None)
+    parser.add_argument("--max-steps", type=int, default=None)
+    parser.add_argument("--max-minutes", type=float, default=None)
+    parser.add_argument("--max-cu", type=float, default=None)
+    parser.add_argument("--cu-per-hour", type=float, default=1.96)
+    parser.add_argument("--colab-unassign-on-exit", action="store_true")
+    parser.add_argument("--drive-sync-dir", type=str, default=None)
+    parser.add_argument("--resume", type=str, default=None, help="Checkpoint path to resume from.")
+    parser.add_argument("--device", type=str, default="auto")
+    parser.add_argument("--batch-size", type=int, default=8)
+    parser.add_argument("--seq-len", type=int, default=2048)
+    parser.add_argument("--seed", type=int, default=42)
+    return parser
+
+
+def _load_model_and_config(config_path: str | None) -> tuple[nn.Module, dict[str, Any], PretrainConfig]:
+    try:
+        from kerbal.config import load_config  # type: ignore[import-not-found]
+        from kerbal.model.modeling_kerbal import KerbalForCausalLM  # type: ignore[import-not-found]
+    except ImportError as exc:
+        raise ImportError(
+            "kerbal-train CLI requires kerbal.config and kerbal.model.modeling_kerbal "
+            "to be installed/merged on PYTHONPATH."
+        ) from exc
+    if config_path is None:
+        raise ValueError("--config is required when running kerbal train CLI.")
+    model_cfg, train_cfg, _infer_cfg = load_config(config_path)
+    model = KerbalForCausalLM(model_cfg)
+    pre_cfg = PretrainConfig.from_train_config(train_cfg)
+    model_cfg_dict = asdict(model_cfg) if hasattr(model_cfg, "__dataclass_fields__") else {}
+    return model, model_cfg_dict, pre_cfg
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
+    model, model_cfg_dict, pre_cfg = _load_model_and_config(args.config)
+
+    pre_cfg.output_dir = args.output_dir
+    if args.total_steps is not None:
+        pre_cfg.total_steps = args.total_steps
+    if args.max_steps is not None:
+        pre_cfg.max_steps = args.max_steps
+    if args.max_minutes is not None:
+        pre_cfg.max_minutes = args.max_minutes
+    if args.max_cu is not None:
+        pre_cfg.max_cu = args.max_cu
+    pre_cfg.cu_per_hour = args.cu_per_hour
+    pre_cfg.colab_unassign_on_exit = args.colab_unassign_on_exit
+    pre_cfg.drive_sync_dir = args.drive_sync_dir
+    pre_cfg.device = args.device
+    pre_cfg.batch_size = args.batch_size
+    pre_cfg.seq_len = args.seq_len
+    pre_cfg.seed = args.seed
+
+    train_loader = ShardDataLoader(
+        args.data_dir,
+        split="train",
+        batch_size=pre_cfg.batch_size,
+        seq_len=pre_cfg.seq_len,
+        seed=pre_cfg.seed,
+    )
+    val_loader = None
+    try:
+        val_loader = ShardDataLoader(
+            args.data_dir,
+            split="val",
+            batch_size=pre_cfg.batch_size,
+            seq_len=pre_cfg.seq_len,
+            shuffle=False,
+            seed=pre_cfg.seed,
+        )
+    except ValueError:
+        val_loader = None
+
+    trainer = KerbalTrainer(
+        model=model,
+        train_loader=train_loader,
+        val_loader=val_loader,
+        config=pre_cfg,
+        model_config_dict=model_cfg_dict,
+    )
+    if args.resume:
+        trainer.load_checkpoint(args.resume)
+
+    summary = trainer.train()
+    print(json.dumps(summary, indent=2, sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
