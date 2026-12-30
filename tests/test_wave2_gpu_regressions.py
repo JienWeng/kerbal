@@ -139,13 +139,10 @@ def test_cuda_graph_bitbin_decode_no_fallback_and_exact_eager_parity(
     )
 
     # Exact parity vs stateless FP32 eager packed decode (matching colab_wave2_verify.py).
-    if group_size is None:
-        engine_cg.dtype = torch.float32
-        engine_cg._graph = None
-        gen_ids_for_stateless = engine_cg.generate(prompt, gen_config=gen_cfg_cg)
-        assert engine_cg.used_cuda_graph is True
-    else:
-        gen_ids_for_stateless = gen_ids
+    engine_cg.dtype = torch.float32
+    engine_cg._graph = None
+    gen_ids_for_stateless = engine_cg.generate(prompt, gen_config=gen_cfg_cg)
+    assert engine_cg.used_cuda_graph is True
 
     eager_ids = prompt.clone()
     with torch.no_grad():
