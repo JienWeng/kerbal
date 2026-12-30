@@ -21,6 +21,10 @@ import torch
 from kerbal.data.prepare_shards import load_tokenizer
 from kerbal.infer.cli import _build_chat_prompt, _resolve_eos_token_id
 from kerbal.infer.engine import GenerationConfig, KerbalEngine
+from kerbal.infer.webui import get_webui_html
+
+_CORS_ALLOW_METHODS = "GET, POST, OPTIONS"
+_CORS_ALLOW_HEADERS = "Content-Type, Authorization"
 
 
 def _utc_iso_now() -> str:
@@ -52,6 +56,14 @@ def _normalize_request_messages(raw_messages: Any) -> list[dict[str, str]]:
     return out
 
 
+def _normalize_completion_prompt(raw_prompt: Any) -> str:
+    if isinstance(raw_prompt, str):
+        return raw_prompt
+    if isinstance(raw_prompt, list) and raw_prompt and all(isinstance(x, str) for x in raw_prompt):
+        return raw_prompt[0]
+    raise ValueError("'prompt' must be a string (or non-empty list of strings).")
+
+
 class KerbalInferenceServer(ThreadingHTTPServer):
     """Multi-threaded stdlib HTTP server wrapping a single thread-safe ``KerbalEngine``."""
 
@@ -80,9 +92,9 @@ class KerbalInferenceServer(ThreadingHTTPServer):
         self.eos_token_id = _resolve_eos_token_id(engine.tokenizer)
         self.quiet = bool(quiet)
 
-    def stream_chat_tokens(
+    def stream_prompt_tokens(
         self,
-        messages: Sequence[Mapping[str, str]],
+        prompt: str,
         *,
         max_new_tokens: int = 256,
         temperature: float = 0.7,
@@ -91,12 +103,11 @@ class KerbalInferenceServer(ThreadingHTTPServer):
         stop_sequences: Sequence[str] = (),
         stats_out: dict[str, Any] | None = None,
     ) -> Iterator[str]:
-        """Serialize generation on ``inference_lock`` and yield decoded text pieces."""
+        """Serialize raw-prompt generation on ``inference_lock`` and yield decoded text pieces."""
         tokenizer = self.engine.tokenizer
         if tokenizer is None:
-            raise RuntimeError("KerbalEngine requires a tokenizer to serve chat completions.")
+            raise RuntimeError("KerbalEngine requires a tokenizer to serve completions.")
 
-        prompt = _build_chat_prompt(messages)
         prompt_ids = [int(t) for t in tokenizer.encode(prompt)]
         if not prompt_ids:
             prompt_ids = [int(getattr(tokenizer, "bos_id", 1))]
@@ -110,9 +121,11 @@ class KerbalInferenceServer(ThreadingHTTPServer):
             use_cuda_graph=bool(self.engine.use_cuda_graph),
         )
 
+        generated_ids: list[int] = []
+        printed_len = 0
         completion_tokens = 0
         finish_reason = "length"
-        accumulated = ""
+        hit_stop = False
 
         with self.inference_lock:
             inp = torch.tensor([prompt_ids], dtype=torch.long, device=self.engine.device)
@@ -121,28 +134,81 @@ class KerbalInferenceServer(ThreadingHTTPServer):
                 if self.eos_token_id is not None and tid == self.eos_token_id:
                     finish_reason = "stop"
                     break
-                piece = tokenizer.decode([tid])
-                if piece == "<|eos|>":
+                generated_ids.append(tid)
+                decoded = tokenizer.decode(generated_ids)
+                if decoded.endswith("<|eos|>"):
+                    before_eos = decoded[: -len("<|eos|>")]
+                    rem = before_eos[printed_len:]
+                    if rem and "\ufffd" not in rem:
+                        printed_len += len(rem)
+                        yield rem
                     finish_reason = "stop"
+                    hit_stop = True
                     break
+
                 completion_tokens += 1
-                accumulated += piece
+
                 if stop_sequences:
-                    hit_stop = False
+                    earliest_stop: int | None = None
                     for seq in stop_sequences:
-                        if seq and seq in accumulated:
-                            hit_stop = True
-                            break
-                    if hit_stop:
+                        if seq:
+                            idx = decoded.find(seq)
+                            if idx != -1 and (earliest_stop is None or idx < earliest_stop):
+                                earliest_stop = idx
+                    if earliest_stop is not None:
+                        rem = decoded[printed_len:earliest_stop]
+                        if rem and "\ufffd" not in rem:
+                            printed_len += len(rem)
+                            yield rem
                         finish_reason = "stop"
+                        hit_stop = True
                         break
-                yield piece
+
+                delta = decoded[printed_len:]
+                if not delta:
+                    continue
+                if "\ufffd" in delta:
+                    safe_delta = delta.split("\ufffd", 1)[0]
+                else:
+                    safe_delta = delta
+                if safe_delta:
+                    printed_len += len(safe_delta)
+                    yield safe_delta
+
+            if not hit_stop and generated_ids:
+                decoded = tokenizer.decode(generated_ids)
+                rem = decoded[printed_len:]
+                if rem and rem != "<|eos|>":
+                    yield rem
 
         if stats_out is not None:
             stats_out["prompt_tokens"] = len(prompt_ids)
             stats_out["completion_tokens"] = completion_tokens
             stats_out["total_tokens"] = len(prompt_ids) + completion_tokens
             stats_out["finish_reason"] = finish_reason
+
+    def stream_chat_tokens(
+        self,
+        messages: Sequence[Mapping[str, str]],
+        *,
+        max_new_tokens: int = 256,
+        temperature: float = 0.7,
+        top_p: float = 0.9,
+        top_k: int = 0,
+        stop_sequences: Sequence[str] = (),
+        stats_out: dict[str, Any] | None = None,
+    ) -> Iterator[str]:
+        """Serialize chat generation on ``inference_lock`` and yield decoded text pieces."""
+        prompt = _build_chat_prompt(messages)
+        yield from self.stream_prompt_tokens(
+            prompt,
+            max_new_tokens=max_new_tokens,
+            temperature=temperature,
+            top_p=top_p,
+            top_k=top_k,
+            stop_sequences=stop_sequences,
+            stats_out=stats_out,
+        )
 
 
 class _KerbalRequestHandler(BaseHTTPRequestHandler):
@@ -153,14 +219,37 @@ class _KerbalRequestHandler(BaseHTTPRequestHandler):
         if not self.server.quiet:
             super().log_message(format, *args)
 
+    def _send_cors_headers(self) -> None:
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", _CORS_ALLOW_METHODS)
+        self.send_header("Access-Control-Allow-Headers", _CORS_ALLOW_HEADERS)
+
     def _send_json(self, status: int, payload: Mapping[str, Any]) -> None:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
+        self._send_cors_headers()
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Connection", "close")
         self.end_headers()
         self.wfile.write(body)
+
+    def _send_html(self, status: int, html: str) -> None:
+        body = html.encode("utf-8")
+        self.send_response(status)
+        self._send_cors_headers()
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_OPTIONS(self) -> None:
+        self.send_response(HTTPStatus.NO_CONTENT)
+        self._send_cors_headers()
+        self.send_header("Content-Length", "0")
+        self.send_header("Connection", "close")
+        self.end_headers()
 
     def _read_json_body(self) -> dict[str, Any]:
         raw_len = self.headers.get("Content-Length")
@@ -183,6 +272,10 @@ class _KerbalRequestHandler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:
         path = urlsplit(self.path).path.rstrip("/") or "/"
+        if path in ("/", "/index.html"):
+            self._send_html(HTTPStatus.OK, get_webui_html())
+            return
+
         if path == "/health":
             self._send_json(
                 HTTPStatus.OK,
@@ -225,6 +318,9 @@ class _KerbalRequestHandler(BaseHTTPRequestHandler):
         if path == "/v1/chat/completions":
             self._handle_openai_chat_completions()
             return
+        if path == "/v1/completions":
+            self._handle_openai_completions()
+            return
         if path == "/api/chat":
             self._handle_ollama_chat()
             return
@@ -252,8 +348,10 @@ class _KerbalRequestHandler(BaseHTTPRequestHandler):
 
         if stream:
             self.send_response(HTTPStatus.OK)
+            self._send_cors_headers()
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
             self.send_header("Cache-Control", "no-cache")
+            self.send_header("X-Accel-Buffering", "no")
             self.send_header("Connection", "close")
             self.end_headers()
 
@@ -338,6 +436,113 @@ class _KerbalRequestHandler(BaseHTTPRequestHandler):
             },
         )
 
+    def _handle_openai_completions(self) -> None:
+        try:
+            req = self._read_json_body()
+            prompt = _normalize_completion_prompt(req.get("prompt"))
+        except (TypeError, ValueError) as exc:
+            self._send_json(
+                HTTPStatus.BAD_REQUEST,
+                {"error": {"message": str(exc), "type": "invalid_request_error"}},
+            )
+            return
+
+        model_name = str(req.get("model") or self.server.model_name)
+        stream = bool(req.get("stream", False))
+        temperature = float(req.get("temperature", 0.7))
+        top_p = float(req.get("top_p", 0.9))
+        top_k = int(req.get("top_k", 0))
+        max_tokens = int(req.get("max_tokens", req.get("max_completion_tokens", 256)))
+        stop_seqs = _parse_stop_sequences(req.get("stop"))
+
+        completion_id = f"cmpl-{uuid.uuid4().hex[:24]}"
+        created = int(time.time())
+        stats: dict[str, Any] = {}
+
+        if stream:
+            self.send_response(HTTPStatus.OK)
+            self._send_cors_headers()
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("X-Accel-Buffering", "no")
+            self.send_header("Connection", "close")
+            self.end_headers()
+
+            for piece in self.server.stream_prompt_tokens(
+                prompt,
+                max_new_tokens=max_tokens,
+                temperature=temperature,
+                top_p=top_p,
+                top_k=top_k,
+                stop_sequences=stop_seqs,
+                stats_out=stats,
+            ):
+                chunk = {
+                    "id": completion_id,
+                    "object": "text_completion",
+                    "created": created,
+                    "model": model_name,
+                    "choices": [
+                        {"text": piece, "index": 0, "logprobs": None, "finish_reason": None}
+                    ],
+                }
+                self.wfile.write(f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n".encode())
+                self.wfile.flush()
+
+            final_chunk = {
+                "id": completion_id,
+                "object": "text_completion",
+                "created": created,
+                "model": model_name,
+                "choices": [
+                    {
+                        "text": "",
+                        "index": 0,
+                        "logprobs": None,
+                        "finish_reason": stats.get("finish_reason", "stop"),
+                    }
+                ],
+            }
+            self.wfile.write(f"data: {json.dumps(final_chunk, ensure_ascii=False)}\n\n".encode())
+            self.wfile.write(b"data: [DONE]\n\n")
+            self.wfile.flush()
+            return
+
+        pieces = list(
+            self.server.stream_prompt_tokens(
+                prompt,
+                max_new_tokens=max_tokens,
+                temperature=temperature,
+                top_p=top_p,
+                top_k=top_k,
+                stop_sequences=stop_seqs,
+                stats_out=stats,
+            )
+        )
+        content = "".join(pieces)
+        self._send_json(
+            HTTPStatus.OK,
+            {
+                "id": completion_id,
+                "object": "text_completion",
+                "created": created,
+                "model": model_name,
+                "choices": [
+                    {
+                        "text": content,
+                        "index": 0,
+                        "logprobs": None,
+                        "finish_reason": stats.get("finish_reason", "stop"),
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": int(stats.get("prompt_tokens", 0)),
+                    "completion_tokens": int(stats.get("completion_tokens", 0)),
+                    "total_tokens": int(stats.get("total_tokens", 0)),
+                },
+            },
+        )
+
     def _handle_ollama_chat(self) -> None:
         try:
             req = self._read_json_body()
@@ -360,8 +565,10 @@ class _KerbalRequestHandler(BaseHTTPRequestHandler):
 
         if stream:
             self.send_response(HTTPStatus.OK)
+            self._send_cors_headers()
             self.send_header("Content-Type", "application/x-ndjson; charset=utf-8")
             self.send_header("Cache-Control", "no-cache")
+            self.send_header("X-Accel-Buffering", "no")
             self.send_header("Connection", "close")
             self.end_headers()
 
