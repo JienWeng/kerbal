@@ -621,26 +621,26 @@ class KerbalBitLinear(nn.Module):
             }
 
         w_q, scales = self.get_ternary_weights()
+        packed_obj: Any
         if fmt == "T5_160":
             if _tc_pack_t5 is not None:
-                packed_dict = _to_packed_dict(
-                    _tc_pack_t5(w_q, scales=scales, group_size=self.group_size, pad_k_multiple=80)
+                packed_obj = _tc_pack_t5(
+                    w_q, scales=scales, group_size=self.group_size, pad_k_multiple=80
                 )
             else:
                 packed_dict = _pack_t5_fallback(
                     w_q, scales=scales, group_size=self.group_size, pad_k_multiple=80
                 )
+                packed_obj = self._wrap_fallback_packed(packed_dict)
         else:
             if _tc_pack_bp2 is not None:
-                packed_dict = _to_packed_dict(
-                    _tc_pack_bp2(
-                        w_q,
-                        scales=scales,
-                        group_size=self.group_size,
-                        tile_m=128,
-                        tile_k=64,
-                        swizzle=True,
-                    )
+                packed_obj = _tc_pack_bp2(
+                    w_q,
+                    scales=scales,
+                    group_size=self.group_size,
+                    tile_m=128,
+                    tile_k=64,
+                    swizzle=True,
                 )
             else:
                 packed_dict = _pack_bp2_fallback(
@@ -651,10 +651,11 @@ class KerbalBitLinear(nn.Module):
                     tile_k=64,
                     swizzle=True,
                 )
+                packed_obj = self._wrap_fallback_packed(packed_dict)
 
         return {
             "dense": False,
-            "packed": packed_dict,
+            "packed": packed_obj,
             "subln": self.subln,
             "subln_weight": (
                 None if self.subln_weight is None else self.subln_weight.detach().cpu().clone()
@@ -662,6 +663,26 @@ class KerbalBitLinear(nn.Module):
             "bias": None if self.bias is None else self.bias.detach().cpu().clone(),
             "eps": self.eps,
         }
+
+    @staticmethod
+    def _wrap_fallback_packed(packed_dict: dict[str, Any]) -> Any:
+        try:
+            from kerbal.infer.exporter import StandalonePackedTernaryTensor
+
+            return StandalonePackedTernaryTensor(
+                fmt=packed_dict["fmt"],
+                orig_shape=tuple(packed_dict["orig_shape"]),
+                padded_shape=tuple(packed_dict["padded_shape"]),
+                group_size=packed_dict["group_size"],
+                scales=packed_dict["scales"],
+                tile_m=int(packed_dict.get("tile_m", 0)),
+                tile_k=int(packed_dict.get("tile_k", 0)),
+                data=packed_dict.get("data"),
+                pos_plane=packed_dict.get("pos_plane"),
+                neg_plane=packed_dict.get("neg_plane"),
+            )
+        except ImportError:
+            return packed_dict
 
     def load_packed_state(
         self,
@@ -684,7 +705,7 @@ class KerbalBitLinear(nn.Module):
             self.use_bitlinear = False
             return
 
-        packed_dict = _transcode_packed(entry["packed"], runtime_format)
+        packed_dict = _transcode_packed(_to_packed_dict(entry["packed"]), runtime_format)
         subln = bool(entry.get("subln", self.subln))
         subln_weight = entry.get("subln_weight")
         bias = entry.get("bias")

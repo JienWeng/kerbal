@@ -20,8 +20,10 @@ from kerbal.model.state import HybridCache
 class KerbalForCausalLM(nn.Module):
     """Scratch 1.58-bit Hybrid Gated DeltaNet + GQA + Double-Sparse ReLU^2 Causal LM."""
 
-    def __init__(self, config: ModelConfig) -> None:
+    def __init__(self, config: ModelConfig | dict[str, Any]) -> None:
         super().__init__()
+        if isinstance(config, dict):
+            config = ModelConfig.from_dict(config)
         self.config = config
         self.layer_types = config.layer_types()
 
@@ -80,6 +82,10 @@ class KerbalForCausalLM(nn.Module):
         for _, module in self.iter_bitlinear_modules():
             if isinstance(module, KerbalBitLinear):
                 module.set_qat_enabled(enabled)
+
+    def set_qat_factor(self, factor: float) -> None:
+        """Enable QAT when ``factor > 0`` (integrates with WSD ``qat_warmup_steps``)."""
+        self.set_qat_enabled(float(factor) > 0.0)
 
     def num_parameters(self, non_embedding: bool = False) -> int:
         """Count unique parameters (deduplicating tied embeddings)."""

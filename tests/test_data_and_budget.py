@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 import torch
-import torch.nn as nn
+from torch import nn
 
 from kerbal.data.dataloader import ShardDataLoader
 from kerbal.data.prepare_shards import (
@@ -135,18 +135,17 @@ def test_budget_guard_max_steps_max_minutes_and_max_cu(tmp_path: Path) -> None:
     # 3. max_cu + colab_unassign_on_exit runs even on exception
     now[0] = 0.0
     unassigned = []
-    with pytest.raises(RuntimeError, match="boom"):
-        with BudgetGuard(
-            BudgetConfig(max_cu=1.0, cu_per_hour=2.0, colab_unassign_on_exit=True),
-            clock=lambda: now[0],
-            on_unassign=lambda: unassigned.append(True) or True,
-        ) as cu_guard:
-            now[0] = 1799.0
-            assert not cu_guard.check(1).should_stop
-            now[0] = 1800.0
-            cu_stop = cu_guard.check(1)
-            assert cu_stop.should_stop and cu_stop.reason == "max_cu=1.0"
-            raise RuntimeError("boom")
+    with pytest.raises(RuntimeError, match="boom"), BudgetGuard(
+        BudgetConfig(max_cu=1.0, cu_per_hour=2.0, colab_unassign_on_exit=True),
+        clock=lambda: now[0],
+        on_unassign=lambda: unassigned.append(True) or True,
+    ) as cu_guard:
+        now[0] = 1799.0
+        assert not cu_guard.check(1).should_stop
+        now[0] = 1800.0
+        cu_stop = cu_guard.check(1)
+        assert cu_stop.should_stop and cu_stop.reason == "max_cu=1.0"
+        raise RuntimeError("boom")
     assert unassigned == [True]
 
 

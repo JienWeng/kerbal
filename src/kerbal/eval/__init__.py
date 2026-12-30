@@ -25,9 +25,9 @@ from kerbal.eval.harness import (
 )
 
 __all__ = [
+    "DEFAULT_NANO_SWEEP_GRID",
     "AutoResearchRunner",
     "BenchResult",
-    "DEFAULT_NANO_SWEEP_GRID",
     "MultipleChoiceItem",
     "PowerMonitor",
     "SweepTrialConfig",

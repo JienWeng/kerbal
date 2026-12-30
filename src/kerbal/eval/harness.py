@@ -12,9 +12,8 @@ from pathlib import Path
 from typing import Any, Literal
 
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
-from torch import Tensor
+from torch import Tensor, nn
 
 from kerbal.data.dataloader import ShardDataLoader
 from kerbal.data.prepare_shards import load_tokenizer
@@ -301,7 +300,7 @@ def _build_haystack_prompt(
     budget = max(0, int(target_tokens) - len(needle_ids) - len(query_ids))
     reps = (budget // len(filler_ids)) + 1
     hay_ids = (filler_ids * reps)[:budget]
-    insert_at = max(0, min(len(hay_ids), int(round(len(hay_ids) * depth))))
+    insert_at = max(0, min(len(hay_ids), round(len(hay_ids) * depth)))
     return hay_ids[:insert_at] + needle_ids + hay_ids[insert_at:] + query_ids
 
 

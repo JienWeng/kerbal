@@ -151,7 +151,7 @@ class WSDScheduler:
         decay_type: DecayType = "cosine",
         min_lr_ratio: float = 0.0,
         l1_target_weight: float = 1e-4,
-    ) -> "WSDScheduler":
+    ) -> WSDScheduler:
         """Create a WSD scheduler that branches directly into decay at ``start_step``."""
         if start_step < 0:
             raise ValueError(f"start_step must be non-negative, got {start_step}")

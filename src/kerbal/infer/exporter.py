@@ -31,9 +31,8 @@ from pathlib import Path
 from typing import Any, Literal
 
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
-from torch import Tensor
+from torch import Tensor, nn
 
 BITBIN_MAGIC = b"KBIT"
 BITBIN_VERSION = 1
@@ -105,7 +104,7 @@ class StandalonePackedTernaryTensor:
     def swizzled(self) -> bool:
         return self.fmt == "BP2_200" and self.tile_m > 0 and self.tile_k > 0
 
-    def to(self, device: torch.device | str) -> "StandalonePackedTernaryTensor":
+    def to(self, device: torch.device | str) -> StandalonePackedTernaryTensor:
         target = torch.device(device)
         return StandalonePackedTernaryTensor(
             fmt=self.fmt,
@@ -397,6 +396,7 @@ def transcode_packed(packed: Any, target_fmt: TernaryFormat) -> Any:
         scales=packed.scales,
         group_size=packed.group_size,
         is_ternary=True,
+        swizzle=(target_fmt == "BP2_200"),
     )
 
 
@@ -404,7 +404,7 @@ def dequantize_ternary(packed: Any, dtype: torch.dtype = torch.float32) -> Tenso
     """Dequantize packed ternary weights + scales into a dense floating tensor."""
     w_q = unpack_ternary_weights(packed).to(torch.float32)
     scales = packed.scales.to(device=w_q.device, dtype=torch.float32)
-    m, k = packed.orig_shape
+    _m, k = packed.orig_shape
     if packed.group_size is None:
         return (w_q * scales).to(dtype=dtype)
     gs = int(packed.group_size)
@@ -506,6 +506,18 @@ def export_bitbin(
             state_obj = payload["model"]
             if isinstance(payload.get("model_config"), dict):
                 inferred_cfg = dict(payload["model_config"])
+            if (
+                isinstance(state_obj, dict)
+                and "bitlinear" not in state_obj
+                and inferred_cfg
+                and not any(_is_packed_ternary(v) for v in state_obj.values())
+            ):
+                from kerbal.config import ModelConfig
+                from kerbal.model.modeling_kerbal import KerbalForCausalLM
+
+                rebuilt = KerbalForCausalLM(ModelConfig.from_dict(inferred_cfg))
+                rebuilt.load_state_dict(state_obj)
+                state_obj, inferred_cfg = _extract_state_from_module(rebuilt, fmt=fmt)
         elif isinstance(payload, dict):
             state_obj = payload
         else:

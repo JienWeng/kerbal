@@ -12,12 +12,12 @@ license = "Apache-2.0"
 license-files = ["LICENSE"]
 dependencies = [
     "torch>=2.3",
+    "numpy>=1.24",
     "pyyaml>=6.0",
     "tokenizers>=0.19",
     "datasets>=2.20",
     "huggingface_hub>=0.24",
-    # Wave 2 pins the published JienWeng/tritcore v0.2.0 GitHub Release URL/wheel once published.
-    "tritcore>=0.2.0",
+    "tritcore @ https://github.com/JienWeng/tritcore/releases/download/v0.2.0/tritcore-0.2.0-py3-none-any.whl",
 ]
 
 [project.optional-dependencies]
@@ -39,3 +39,7 @@ addopts = "-ra"
 [tool.ruff]
 line-length = 100
 target-version = "py310"
+
+[tool.ruff.lint]
+# Intentional broad catches for optional GPU/NVML/tritcore probes and top-level Colab runner safety.
+ignore = ["BLE001", "S110", "PYI034"]

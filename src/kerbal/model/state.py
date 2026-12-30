@@ -30,17 +30,20 @@ class HybridCache:
     seq_pos: int
     pos_tensor: Tensor
     positions_arange: Tensor
+    static_mask_mode: bool = False
 
     @classmethod
     def allocate(
         cls,
-        config: ModelConfig,
+        config: ModelConfig | dict[str, object],
         batch_size: int = 1,
         max_seq_len: int | None = None,
         device: torch.device | str = "cpu",
         dtype: torch.dtype = torch.float32,
     ) -> HybridCache:
         """Allocate zero-initialized static buffers for all layers."""
+        if isinstance(config, dict):
+            config = ModelConfig.from_dict(config)  # type: ignore[arg-type]
         if batch_size <= 0:
             raise ValueError(f"batch_size must be positive, got {batch_size}")
         eff_max_seq = config.max_seq_len if max_seq_len is None else int(max_seq_len)

@@ -13,7 +13,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Literal
 
-import torch.nn as nn
+from torch import nn
 
 from kerbal.data.dataloader import ShardDataLoader
 from kerbal.train.budget_guard import BudgetConfig, BudgetGuard
@@ -365,7 +365,9 @@ def main(argv: list[str] | None = None) -> int:
 
     def _model_factory(tc: SweepTrialConfig) -> nn.Module:
         m_cfg = base_model_cfg
-        if hasattr(m_cfg, "deltanet_gqa_ratio"):
+        if hasattr(m_cfg, "deltanet_ratio"):
+            m_cfg = replace(m_cfg, deltanet_ratio=tc.deltanet_gqa_ratio)
+        elif hasattr(m_cfg, "deltanet_gqa_ratio"):
             m_cfg = replace(m_cfg, deltanet_gqa_ratio=tc.deltanet_gqa_ratio)
         return KerbalForCausalLM(m_cfg)
 

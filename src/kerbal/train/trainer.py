@@ -9,16 +9,14 @@ import math
 import os
 import random
 import time
-from collections.abc import Iterable
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
-from torch import Tensor
+from torch import Tensor, nn
 
 from kerbal.data.dataloader import ShardDataLoader
 from kerbal.train.budget_guard import BudgetConfig, BudgetGuard, sync_to_drive
@@ -208,12 +206,27 @@ class PretrainConfig:
     )
 
     @classmethod
-    def from_train_config(cls, train_cfg: Any, **overrides: Any) -> "PretrainConfig":
+    def from_train_config(cls, train_cfg: Any, **overrides: Any) -> PretrainConfig:
         """Build ``PretrainConfig`` from a sibling ``kerbal.config.TrainConfig`` instance."""
         values: dict[str, Any] = {}
         for fld in cls.__dataclass_fields__:
             if hasattr(train_cfg, fld):
                 values[fld] = getattr(train_cfg, fld)
+        field_aliases = {
+            "micro_batch_size": ("batch_size",),
+            "grad_clip": ("grad_clip_norm",),
+            "weight_decay": ("muon_weight_decay", "adamw_weight_decay"),
+            "relu2_l1_weight": ("l1_target_weight",),
+            "out_dir": ("output_dir",),
+            "checkpoint_every": ("save_interval",),
+            "eval_every": ("eval_interval",),
+            "max_steps": ("total_steps", "max_steps"),
+        }
+        for src_name, dst_names in field_aliases.items():
+            if hasattr(train_cfg, src_name):
+                val = getattr(train_cfg, src_name)
+                for dst in dst_names:
+                    values[dst] = val
         values.update(overrides)
         return cls(**values)
 
@@ -272,11 +285,18 @@ def _extract_loss_and_aux(
 ) -> tuple[Tensor, Tensor | None, float | None]:
     if isinstance(output, dict):
         logits = output.get("logits")
-        loss = output.get("loss")
-        if loss is None:
-            if logits is None:
+        if logits is not None:
+            # ShardDataLoader emits pre-shifted (t[:-1], t[1:]) pairs, so compute CE
+            # directly on logits rather than relying on HF-style internal shifting.
+            loss = F.cross_entropy(
+                logits.reshape(-1, logits.size(-1)).float(),
+                labels.reshape(-1),
+                ignore_index=-100,
+            )
+        else:
+            loss = output.get("loss")
+            if loss is None:
                 raise ValueError("Model output dict must contain 'loss' or 'logits'.")
-            loss = F.cross_entropy(logits.reshape(-1, logits.size(-1)).float(), labels.reshape(-1))
         aux_l1 = output.get("aux_l1_loss")
         sparsity_val = output.get("sparsity")
         sparsity = (
@@ -286,7 +306,11 @@ def _extract_loss_and_aux(
         )
         return loss, aux_l1 if isinstance(aux_l1, Tensor) else None, sparsity
     if isinstance(output, Tensor):
-        loss = F.cross_entropy(output.reshape(-1, output.size(-1)).float(), labels.reshape(-1))
+        loss = F.cross_entropy(
+            output.reshape(-1, output.size(-1)).float(),
+            labels.reshape(-1),
+            ignore_index=-100,
+        )
         return loss, None, None
     raise TypeError(f"Unsupported model forward output type: {type(output).__name__}")
 
@@ -377,8 +401,9 @@ class KerbalTrainer:
         self.budget_guard = BudgetGuard(b_cfg, **guard_kwargs)
 
     def _call_model(self, input_ids: Tensor, labels: Tensor) -> Any:
+        del labels
         try:
-            return self.model(input_ids, labels=labels, return_aux=True)
+            return self.model(input_ids, return_aux=True)
         except TypeError:
             return self.model(input_ids)
 

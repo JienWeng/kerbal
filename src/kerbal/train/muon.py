@@ -12,8 +12,7 @@ from collections.abc import Iterable, Mapping
 from typing import Any, Literal
 
 import torch
-import torch.nn as nn
-from torch import Tensor
+from torch import Tensor, nn
 from torch.optim import Optimizer
 
 RMSScaleMode = Literal["aspect_ratio", "moonlight", "none"]
@@ -142,9 +141,7 @@ def partition_parameters(
             return True
         if id(p) in embed_ids or p.data_ptr() in embed_ptrs:
             return True
-        if _is_excluded_name(name):
-            return True
-        return False
+        return _is_excluded_name(name)
 
     # Prefer explicit iter_bitlinear_modules() contract when available.
     bitlinear_ids: set[int] = set()
@@ -175,10 +172,7 @@ def partition_parameters(
         if use_muon:
             muon_params.append(p)
             muon_names.append(name)
-        elif p.ndim >= 2 and id(p) not in embed_ids and p.data_ptr() not in embed_ptrs and not _is_excluded_name(name):
-            adamw_decay_params.append(p)
-            adamw_decay_names.append(name)
-        elif p.ndim == 2 and "lm_head" in name.lower() and p.data_ptr() not in embed_ptrs:
+        elif p.ndim >= 2 and id(p) not in embed_ids and p.data_ptr() not in embed_ptrs and not _is_excluded_name(name) or p.ndim == 2 and "lm_head" in name.lower() and p.data_ptr() not in embed_ptrs:
             adamw_decay_params.append(p)
             adamw_decay_names.append(name)
         else:
@@ -334,7 +328,7 @@ class MuonAdamW(Optimizer):
                 raise ValueError(f"Unsupported optimizer_type: {group['optimizer_type']!r}")
 
     @classmethod
-    def from_model(cls, model: nn.Module, **kwargs: Any) -> "MuonAdamW":
+    def from_model(cls, model: nn.Module, **kwargs: Any) -> MuonAdamW:
         """Construct ``MuonAdamW`` by automatically partitioning ``model`` parameters."""
         return cls(model, **kwargs)
 

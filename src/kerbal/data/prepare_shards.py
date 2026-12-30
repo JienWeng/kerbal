@@ -100,7 +100,7 @@ class ShardManifest:
         }
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> "ShardManifest":
+    def from_dict(cls, data: Mapping[str, Any]) -> ShardManifest:
         shards = [
             ShardMetadata(
                 filename=str(s["filename"]),
@@ -137,7 +137,7 @@ class ShardManifest:
         return out_path
 
     @classmethod
-    def load(cls, path: str | Path) -> "ShardManifest":
+    def load(cls, path: str | Path) -> ShardManifest:
         manifest_path = Path(path)
         data = json.loads(manifest_path.read_text())
         return cls.from_dict(data)
@@ -232,7 +232,7 @@ class FallbackTokenizer:
         return out_path
 
     @classmethod
-    def load(cls, path: str | Path) -> "FallbackTokenizer":
+    def load(cls, path: str | Path) -> FallbackTokenizer:
         data = json.loads(Path(path).read_text())
         return cls(vocab_size=int(data.get("vocab_size", 32000)))
 
@@ -498,7 +498,7 @@ def build_shards(
     rng_src = np.random.default_rng(seed)
     rng_split = np.random.default_rng(seed + 101)
 
-    target_val_tokens = int(round(max_tokens * val_ratio))
+    target_val_tokens = round(max_tokens * val_ratio)
     target_train_tokens = max_tokens - target_val_tokens
 
     train_buf: list[int] = []

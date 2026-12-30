@@ -9,12 +9,12 @@ from typing import Any
 
 import pytest
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
+from torch import nn
 
 from kerbal.data.dataloader import ShardDataLoader
 from kerbal.data.prepare_shards import FallbackTokenizer, build_synthetic_shards
-from kerbal.eval.autoresearch import AutoResearchRunner, SweepTrialConfig, generate_sweep_trials
+from kerbal.eval.autoresearch import AutoResearchRunner, generate_sweep_trials
 from kerbal.eval.bench_e2e import benchmark_engine
 from kerbal.eval.harness import (
     MultipleChoiceItem,
@@ -63,7 +63,7 @@ class DummyHybridCache:
         max_seq_len: int,
         device: torch.device,
         dtype: torch.dtype,
-    ) -> "DummyHybridCache":
+    ) -> DummyHybridCache:
         return cls(batch_size, max_seq_len, device, dtype)
 
     def reset(self) -> None:
@@ -126,7 +126,7 @@ class DummyKerbalLM(nn.Module):
         }
 
     @classmethod
-    def from_packed_state(cls, state: dict[str, Any], runtime_format: str = "BP2_200") -> "DummyKerbalLM":
+    def from_packed_state(cls, state: dict[str, Any], runtime_format: str = "BP2_200") -> DummyKerbalLM:
         cfg = DummyModelConfig(**state["config"])
         model = cls(cfg)
         with torch.no_grad():
@@ -256,7 +256,7 @@ def test_bitbin_load_roundtrip_and_engine_greedy_streaming_parity(tmp_path: Path
     )
     engine.cache_cls = DummyHybridCache
     assert not engine.used_cuda_graph
-    assert getattr(engine.model, "_runtime_format") == "BP2_200"
+    assert engine.model._runtime_format == "BP2_200"
 
     prompt = torch.randint(0, 128, (2, 11), dtype=torch.long)
 

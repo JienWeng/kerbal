@@ -22,10 +22,10 @@ from kerbal.train.sft import (
 from kerbal.train.trainer import KerbalTrainer, LiveVitals, PretrainConfig
 
 __all__ = [
+    "IGNORE_INDEX",
     "BudgetConfig",
     "BudgetGuard",
     "BudgetStopReason",
-    "IGNORE_INDEX",
     "KerbalTrainer",
     "LiveVitals",
     "MuonAdamW",

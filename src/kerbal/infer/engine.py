@@ -8,9 +8,8 @@ from pathlib import Path
 from typing import Any
 
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
-from torch import Tensor
+from torch import Tensor, nn
 
 from kerbal.infer.exporter import TernaryFormat, load_model_from_bitbin
 
@@ -81,7 +80,7 @@ def sample_next_token(
 def _get_cache_position(cache: Any) -> int | None:
     if cache is None:
         return None
-    for attr in ("pos", "seq_len", "seen_tokens", "offset", "_pos"):
+    for attr in ("seq_pos", "pos", "seq_len", "seen_tokens", "offset", "_pos"):
         val = getattr(cache, attr, None)
         if isinstance(val, int):
             return val
@@ -115,7 +114,15 @@ class KerbalEngine:
         self.model = model.to(self.device)
         self.model.eval()
         self.tokenizer = tokenizer
-        self.model_config = model_config if model_config is not None else getattr(model, "config", None)
+        model_attr_cfg = getattr(model, "config", None)
+        if model_config is None or (
+            isinstance(model_config, dict)
+            and model_attr_cfg is not None
+            and not isinstance(model_attr_cfg, dict)
+        ):
+            self.model_config = model_attr_cfg
+        else:
+            self.model_config = model_config
         self.cache_cls = cache_cls
         self.max_seq_len = max_seq_len
         self.use_cuda_graph = bool(use_cuda_graph)
@@ -139,7 +146,7 @@ class KerbalEngine:
         device: str | torch.device | None = None,
         use_cuda_graph: bool = True,
         verify: bool = True,
-    ) -> "KerbalEngine":
+    ) -> KerbalEngine:
         """Load a verified ``.bitbin`` checkpoint directly into a ready ``KerbalEngine``."""
         target_device = torch.device(device) if device is not None else torch.device(
             "cuda" if torch.cuda.is_available() else "cpu"
@@ -236,12 +243,16 @@ class KerbalEngine:
             self.used_cuda_graph = True
             return True
 
+        has_static_flag = hasattr(cache, "static_mask_mode")
+        prev_static_flag = bool(getattr(cache, "static_mask_mode", False))
         try:
+            if has_static_flag:
+                cache.static_mask_mode = True
             static_in = torch.zeros((batch_size, 1), dtype=torch.long, device=self.device)
             warmup_stream = torch.cuda.Stream(device=self.device)
             warmup_stream.wait_stream(torch.cuda.current_stream(device=self.device))
             with torch.cuda.stream(warmup_stream):
-                out_logits, _ = self._forward_step(static_in, cache)
+                _out_logits, _ = self._forward_step(static_in, cache)
             torch.cuda.current_stream(device=self.device).wait_stream(warmup_stream)
 
             graph = torch.cuda.CUDAGraph()
@@ -265,6 +276,9 @@ class KerbalEngine:
             self.used_cuda_graph = False
             self._cuda_graph_fallback_reason = str(exc)
             return False
+        finally:
+            if has_static_flag:
+                cache.static_mask_mode = prev_static_flag
 
     @torch.no_grad()
     def _decode_step(self, next_token: Tensor, cache: Any | None) -> tuple[Tensor, Any | None]:
@@ -371,9 +385,7 @@ class KerbalEngine:
         if input_ids.ndim == 1:
             input_ids = input_ids.unsqueeze(0)
         prompt = input_ids.to(device=self.device, dtype=torch.long)
-        chunks = [prompt]
-        for tok in self.generate_tokens(prompt, gen_config=gen_config):
-            chunks.append(tok)
+        chunks = [prompt, *self.generate_tokens(prompt, gen_config=gen_config)]
         return torch.cat(chunks, dim=-1)
 
     def stream_text(

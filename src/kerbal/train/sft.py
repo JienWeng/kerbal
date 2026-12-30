@@ -12,9 +12,8 @@ from pathlib import Path
 from typing import Any
 
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
-from torch import Tensor
+from torch import Tensor, nn
 from torch.utils.data import DataLoader, Dataset
 
 from kerbal.data.prepare_shards import load_tokenizer
@@ -68,7 +67,7 @@ def normalize_messages(record: Mapping[str, Any]) -> list[dict[str, str]]:
         return out
 
     if "prompt" in record and "response" in record:
-        if "system" in record and record["system"]:
+        if record.get("system"):
             out.append({"role": "system", "content": str(record["system"])})
         out.append({"role": "user", "content": str(record["prompt"])})
         out.append({"role": "assistant", "content": str(record["response"])})

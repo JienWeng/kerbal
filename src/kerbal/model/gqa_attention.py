@@ -122,8 +122,10 @@ class GQAAttention(nn.Module):
                 raise ValueError("layer_idx is required when cache is provided")
             if t == 1:
                 k_buf, v_buf = cache.update_kv_step(layer_idx, k, v)
-                capturing = x.is_cuda and torch.cuda.is_current_stream_capturing()
-                if capturing:
+                use_static_mask = (
+                    x.is_cuda and torch.cuda.is_current_stream_capturing()
+                ) or bool(getattr(cache, "static_mask_mode", False))
+                if use_static_mask:
                     k_full = k_buf.repeat_interleave(self.n_rep, dim=1) if self.n_rep > 1 else k_buf
                     v_full = v_buf.repeat_interleave(self.n_rep, dim=1) if self.n_rep > 1 else v_buf
                     mask = (cache.positions_arange <= cache.pos_tensor).view(1, 1, 1, -1)

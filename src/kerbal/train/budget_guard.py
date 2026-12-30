@@ -198,12 +198,12 @@ class BudgetGuard:
                 pass
         self._prev_handlers.clear()
 
-    def __enter__(self) -> "BudgetGuard":
+    def __enter__(self) -> BudgetGuard:
         self.start()
         self._install_handlers()
         return self
 
-    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> bool:
+    def __exit__(self, exc_type: object, exc_val: object, exc_tb: object) -> bool:
         try:
             self._restore_handlers()
         finally:

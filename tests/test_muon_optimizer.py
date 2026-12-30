@@ -8,8 +8,8 @@ from collections.abc import Iterator
 
 import pytest
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
+from torch import nn
 
 from kerbal.train.muon import MuonAdamW, newton_schulz_5, partition_parameters
 from kerbal.train.scheduler import WSDScheduleConfig, WSDScheduler

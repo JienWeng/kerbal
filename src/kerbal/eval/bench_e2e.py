@@ -43,7 +43,7 @@ class PowerMonitor:
             except Exception:
                 break
 
-    def __enter__(self) -> "PowerMonitor":
+    def __enter__(self) -> PowerMonitor:
         self._t0 = time.monotonic()
         if not torch.cuda.is_available():
             return self
@@ -66,7 +66,7 @@ class PowerMonitor:
             self.available = False
         return self
 
-    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> bool:
+    def __exit__(self, exc_type: object, exc_val: object, exc_tb: object) -> bool:
         self._t1 = time.monotonic()
         if not self.available:
             return False
@@ -124,16 +124,22 @@ def benchmark_engine(
     decode_tokens: int = 64,
     warmup_iters: int = 1,
     measure_iters: int = 3,
-    vocab_size: int = 32000,
+    vocab_size: int | None = None,
     seed: int = 0,
 ) -> list[BenchResult]:
     """Benchmark prefill, decode, e2e ``tok/s``, peak VRAM (MB), and ``mJ/token``."""
+    if vocab_size is None:
+        cfg = engine.model_config
+        inferred = cfg.get("vocab_size") if isinstance(cfg, dict) else getattr(cfg, "vocab_size", None)
+        eff_vocab = int(inferred) if inferred is not None else 32000
+    else:
+        eff_vocab = int(vocab_size)
     results: list[BenchResult] = []
     gen = torch.Generator(device="cpu").manual_seed(seed)
 
     for ctx_len in context_lengths:
         prompt = torch.randint(
-            0, vocab_size, (batch_size, int(ctx_len)), dtype=torch.long, generator=gen
+            0, eff_vocab, (batch_size, int(ctx_len)), dtype=torch.long, generator=gen
         ).to(engine.device)
 
         # Warmup runs
@@ -288,13 +294,13 @@ def main(argv: list[str] | None = None) -> int:
     ctx_lengths = [int(x.strip()) for x in args.context_lengths.split(",") if x.strip()]
     bitbin_engine = KerbalEngine.from_bitbin(args.bitbin, device=device, use_cuda_graph=True)
 
-    kwargs = dict(
-        context_lengths=ctx_lengths,
-        batch_size=args.batch_size,
-        decode_tokens=args.decode_tokens,
-        warmup_iters=args.warmup_iters,
-        measure_iters=args.measure_iters,
-    )
+    kwargs: dict[str, Any] = {
+        "context_lengths": ctx_lengths,
+        "batch_size": args.batch_size,
+        "decode_tokens": args.decode_tokens,
+        "warmup_iters": args.warmup_iters,
+        "measure_iters": args.measure_iters,
+    }
     if args.bf16:
         from kerbal.model.modeling_kerbal import KerbalForCausalLM  # type: ignore[import-not-found]
 
