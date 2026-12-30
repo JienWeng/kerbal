@@ -19,7 +19,12 @@ from kerbal.train.sft import (
     load_sft_records,
     normalize_messages,
 )
-from kerbal.train.trainer import KerbalTrainer, LiveVitals, PretrainConfig
+from kerbal.train.trainer import (
+    KerbalTrainer,
+    LiveVitals,
+    PretrainConfig,
+    compute_distillation_loss,
+)
 from kerbal.train.xla_utils import (
     get_xla_device,
     has_xla,
@@ -45,6 +50,7 @@ __all__ = [
     "WSDScheduleConfig",
     "WSDScheduler",
     "collate_sft_batch",
+    "compute_distillation_loss",
     "format_chat_and_mask",
     "get_xla_device",
     "has_xla",

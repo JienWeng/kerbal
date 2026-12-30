@@ -245,6 +245,13 @@ class TrainConfig:
     seed: int = 42
     compile_model: bool = False
     grad_checkpointing: bool = False
+    anneal_manifest: str | None = None
+    anneal_start_step: int | None = None
+    teacher_checkpoint: str | None = None
+    teacher_model: str | None = None
+    distill_alpha: float = 0.5
+    distill_temp: float = 2.0
+    distill_topk: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize configuration to a plain dictionary."""
@@ -269,6 +276,7 @@ class TrainConfig:
                 "eval_every",
                 "seed",
             },
+            opt_int_fields={"anneal_start_step", "distill_topk"},
             float_fields={
                 "muon_lr",
                 "adamw_lr",
@@ -277,6 +285,8 @@ class TrainConfig:
                 "relu2_l1_weight",
                 "grad_clip",
                 "max_minutes",
+                "distill_alpha",
+                "distill_temp",
             },
             bool_fields={"compile_model", "grad_checkpointing"},
             allowed_fields=set(cls.__dataclass_fields__.keys()),

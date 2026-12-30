@@ -2,6 +2,9 @@
 
 from kerbal.data.dataloader import DataLoaderState, ShardDataLoader, ShardDataset
 from kerbal.data.prepare_shards import (
+    ANNEAL_DATA_MIX,
+    ANNEAL_DATA_SOURCES,
+    DATA_PRESETS,
     DEFAULT_DATA_MIX,
     DEFAULT_HF_SOURCES,
     FallbackTokenizer,
@@ -17,6 +20,9 @@ from kerbal.data.prepare_shards import (
 )
 
 __all__ = [
+    "ANNEAL_DATA_MIX",
+    "ANNEAL_DATA_SOURCES",
+    "DATA_PRESETS",
     "DEFAULT_DATA_MIX",
     "DEFAULT_HF_SOURCES",
     "DataLoaderState",

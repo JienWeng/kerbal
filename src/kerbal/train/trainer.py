@@ -209,6 +209,13 @@ class PretrainConfig:
     cu_per_hour: float = 1.96
     colab_unassign_on_exit: bool = False
     drive_sync_dir: str | None = None
+    anneal_manifest: str | None = None
+    anneal_start_step: int | None = None
+    teacher_checkpoint: str | None = None
+    teacher_model: str | None = None
+    distill_alpha: float = 0.5
+    distill_temp: float = 2.0
+    distill_topk: int | None = None
     data_mix: dict[str, float] = field(
         default_factory=lambda: {"starcoder2": 0.50, "fineweb_edu": 0.35, "finemath": 0.15}
     )
@@ -277,6 +284,171 @@ def _atomic_torch_save(payload: dict[str, Any], target_path: Path) -> Path:
     return target_path
 
 
+def _extract_logits(output: Any) -> Tensor:
+    if isinstance(output, Tensor):
+        return output
+    if isinstance(output, dict) and output.get("logits") is not None:
+        return output["logits"]
+    logits = getattr(output, "logits", None)
+    if isinstance(logits, Tensor):
+        return logits
+    raise TypeError(f"Unsupported model forward output type for logits: {type(output).__name__}")
+
+
+def _extract_aux(output: Any) -> tuple[Tensor | None, Tensor | float | None]:
+    if not isinstance(output, dict):
+        return None, None
+    aux_l1 = output.get("aux_l1_loss")
+    sparsity_val = output.get("sparsity")
+    if isinstance(sparsity_val, Tensor):
+        sparsity: Tensor | float | None = sparsity_val.detach()
+    elif sparsity_val is None:
+        sparsity = None
+    else:
+        sparsity = float(sparsity_val)
+    return (aux_l1 if isinstance(aux_l1, Tensor) else None), sparsity
+
+
+def _strip_orig_mod_prefix(state_dict: dict[str, Any]) -> dict[str, Any]:
+    prefix = "_orig_mod."
+    return {k.removeprefix(prefix): v for k, v in state_dict.items()}
+
+
+def _infer_vocab_size(model: nn.Module) -> int | None:
+    cfg = getattr(model, "config", None)
+    vocab_size = getattr(cfg, "vocab_size", None)
+    if isinstance(vocab_size, int):
+        return vocab_size
+    get_out = getattr(model, "get_output_embeddings", None)
+    if callable(get_out):
+        out_emb = get_out()
+        weight = getattr(out_emb, "weight", None)
+        if isinstance(weight, Tensor) and weight.ndim >= 2:
+            return int(weight.shape[0])
+    for attr in ("lm_head", "embed_tokens"):
+        mod = getattr(model, attr, None)
+        weight = getattr(mod, "weight", None)
+        if isinstance(weight, Tensor) and weight.ndim >= 2:
+            return int(weight.shape[0])
+    return None
+
+
+def _load_teacher_from_checkpoint(
+    checkpoint_path: str | Path,
+    *,
+    fallback_model_config: dict[str, Any] | None = None,
+) -> nn.Module:
+    from kerbal.config import ModelConfig
+    from kerbal.model.modeling_kerbal import KerbalForCausalLM
+
+    path = Path(checkpoint_path)
+    payload = torch.load(path, map_location="cpu", weights_only=False)
+    if isinstance(payload, dict) and "model" in payload:
+        raw_state = payload["model"]
+        raw_cfg = payload.get("model_config")
+    elif isinstance(payload, dict):
+        raw_state = payload
+        raw_cfg = None
+    else:
+        raise TypeError(f"Unsupported teacher checkpoint payload in {path}: {type(payload).__name__}")
+
+    if isinstance(raw_cfg, ModelConfig):
+        model_cfg = raw_cfg
+    elif isinstance(raw_cfg, dict) and raw_cfg:
+        model_cfg = ModelConfig.from_dict(raw_cfg)
+    elif fallback_model_config:
+        model_cfg = ModelConfig.from_dict(fallback_model_config)
+    else:
+        raise ValueError(
+            f"Teacher checkpoint {path} does not contain 'model_config' and no fallback model_config was provided."
+        )
+
+    teacher = KerbalForCausalLM(model_cfg)
+    teacher.load_state_dict(_strip_orig_mod_prefix(raw_state))
+    return teacher
+
+
+def _load_teacher_from_hf(
+    model_name_or_path: str,
+    *,
+    dtype: torch.dtype = torch.bfloat16,
+) -> nn.Module:
+    try:
+        from transformers import AutoModelForCausalLM  # type: ignore[import-not-found]
+    except ImportError as exc:
+        raise ImportError(
+            "Loading a HuggingFace teacher via --teacher-model requires the 'transformers' "
+            "package. Install 'transformers' or pass --teacher-checkpoint with a local Kerbal .pt checkpoint."
+        ) from exc
+    return AutoModelForCausalLM.from_pretrained(model_name_or_path, torch_dtype=dtype)
+
+
+def compute_distillation_loss(
+    student_logits: Tensor,
+    teacher_logits: Tensor,
+    labels: Tensor,
+    *,
+    alpha: float = 0.5,
+    temperature: float = 2.0,
+    topk: int | None = None,
+    ignore_index: int = -100,
+) -> tuple[Tensor, Tensor, Tensor]:
+    """Compute ``(1 - alpha) * CE + alpha * T^2 * KL`` with optional top-K teacher gathering.
+
+    Returns ``(combined_loss, ce_loss, scaled_kl_loss)`` where ``scaled_kl_loss`` already
+    includes the ``T**2`` factor.
+    """
+    if student_logits.size(-1) != teacher_logits.size(-1):
+        raise ValueError(
+            f"Teacher logit vocab dimension ({teacher_logits.size(-1)}) does not match "
+            f"student logit vocab dimension ({student_logits.size(-1)}). Online teacher logit "
+            "KL distillation requires matching tokenizer/vocabulary sizes."
+        )
+    if not (0.0 <= alpha <= 1.0):
+        raise ValueError(f"distill_alpha must be in [0.0, 1.0], got {alpha}")
+    if temperature <= 0.0:
+        raise ValueError(f"distill_temp must be positive, got {temperature}")
+    if topk is not None and topk <= 0:
+        raise ValueError(f"distill_topk must be positive or None, got {topk}")
+
+    vocab_size = student_logits.size(-1)
+    s_flat = student_logits.reshape(-1, vocab_size)
+    t_flat = teacher_logits.detach().reshape(-1, vocab_size)
+    y_flat = labels.reshape(-1)
+
+    ce_loss = F.cross_entropy(s_flat.float(), y_flat, ignore_index=ignore_index)
+
+    valid_mask = y_flat != ignore_index
+    if not bool(valid_mask.any().item()):
+        scaled_kl = s_flat.new_zeros((), dtype=torch.float32)
+    else:
+        if bool(valid_mask.all().item()):
+            s_valid = s_flat
+            t_valid = t_flat
+        else:
+            s_valid = s_flat[valid_mask]
+            t_valid = t_flat[valid_mask]
+
+        inv_t = 1.0 / float(temperature)
+        t_sq = float(temperature) ** 2
+        if topk is not None and topk < vocab_size:
+            with torch.no_grad():
+                t_top_vals, t_top_idx = torch.topk(t_valid.float(), k=int(topk), dim=-1)
+                t_probs = F.softmax(t_top_vals * inv_t, dim=-1)
+            s_top_vals = torch.gather(s_valid, dim=-1, index=t_top_idx).float()
+            s_log_probs = F.log_softmax(s_top_vals * inv_t, dim=-1)
+            kl_per_token = F.kl_div(s_log_probs, t_probs, reduction="none", log_target=False).sum(dim=-1)
+            scaled_kl = kl_per_token.mean() * t_sq
+        else:
+            with torch.no_grad():
+                t_probs = F.softmax(t_valid.float() * inv_t, dim=-1)
+            s_log_probs = F.log_softmax(s_valid.float() * inv_t, dim=-1)
+            scaled_kl = F.kl_div(s_log_probs, t_probs, reduction="batchmean", log_target=False) * t_sq
+
+    combined = (1.0 - float(alpha)) * ce_loss + float(alpha) * scaled_kl
+    return combined, ce_loss, scaled_kl
+
+
 def _extract_loss_and_aux(
     output: Any,
     labels: Tensor,
@@ -295,15 +467,8 @@ def _extract_loss_and_aux(
             loss = output.get("loss")
             if loss is None:
                 raise ValueError("Model output dict must contain 'loss' or 'logits'.")
-        aux_l1 = output.get("aux_l1_loss")
-        sparsity_val = output.get("sparsity")
-        if isinstance(sparsity_val, Tensor):
-            sparsity: Tensor | float | None = sparsity_val.detach()
-        elif sparsity_val is None:
-            sparsity = None
-        else:
-            sparsity = float(sparsity_val)
-        return loss, aux_l1 if isinstance(aux_l1, Tensor) else None, sparsity
+        aux_l1, sparsity = _extract_aux(output)
+        return loss, aux_l1, sparsity
     if isinstance(output, Tensor):
         loss = F.cross_entropy(
             output.reshape(-1, output.size(-1)).float(),
@@ -330,12 +495,25 @@ class KerbalTrainer:
         config: PretrainConfig,
         *,
         val_loader: Any | None = None,
+        anneal_loader: Any | None = None,
+        teacher_model: nn.Module | None = None,
         optimizer: MuonAdamW | None = None,
         scheduler: WSDScheduler | None = None,
         budget_config: BudgetConfig | None = None,
         model_config_dict: dict[str, Any] | None = None,
         clock: Any | None = None,
     ) -> None:
+        if not (0.0 <= config.distill_alpha <= 1.0):
+            raise ValueError(f"distill_alpha must be in [0.0, 1.0], got {config.distill_alpha}")
+        if config.distill_temp <= 0.0:
+            raise ValueError(f"distill_temp must be positive, got {config.distill_temp}")
+        if config.distill_topk is not None and config.distill_topk <= 0:
+            raise ValueError(f"distill_topk must be positive or None, got {config.distill_topk}")
+        if config.anneal_start_step is not None and config.anneal_start_step < 0:
+            raise ValueError(
+                f"anneal_start_step must be non-negative or None, got {config.anneal_start_step}"
+            )
+
         self.config = config
         self.device = resolve_device(config.device)
         self._is_xla = is_xla_device(self.device)
@@ -354,6 +532,62 @@ class KerbalTrainer:
         self.train_loader = train_loader
         self.val_loader = val_loader
         self.model_config_dict = model_config_dict or {}
+
+        if anneal_loader is not None:
+            self.anneal_loader: Any | None = anneal_loader
+        elif config.anneal_manifest is not None:
+            self.anneal_loader = ShardDataLoader(
+                config.anneal_manifest,
+                split="train",
+                batch_size=int(getattr(train_loader, "batch_size", config.batch_size)),
+                seq_len=int(getattr(train_loader, "seq_len", config.seq_len)),
+                seed=int(getattr(train_loader, "seed", config.seed)),
+            )
+        else:
+            self.anneal_loader = None
+
+        self.teacher_model: nn.Module | None = None
+        if teacher_model is not None:
+            resolved_teacher: nn.Module | None = teacher_model
+        elif config.teacher_checkpoint is not None and config.teacher_model is not None:
+            raise ValueError("Specify at most one of teacher_checkpoint or teacher_model.")
+        elif config.teacher_checkpoint is not None:
+            resolved_teacher = _load_teacher_from_checkpoint(
+                config.teacher_checkpoint,
+                fallback_model_config=self.model_config_dict,
+            )
+        elif config.teacher_model is not None:
+            hf_dtype = torch.bfloat16 if config.mixed_precision == "bf16" else torch.float32
+            resolved_teacher = _load_teacher_from_hf(config.teacher_model, dtype=hf_dtype)
+        else:
+            resolved_teacher = None
+
+        if resolved_teacher is not None:
+            student_vocab = _infer_vocab_size(self.model)
+            teacher_vocab = _infer_vocab_size(resolved_teacher)
+            if (
+                student_vocab is not None
+                and teacher_vocab is not None
+                and teacher_vocab != student_vocab
+            ):
+                raise ValueError(
+                    f"Teacher vocab_size ({teacher_vocab}) does not match student vocab_size "
+                    f"({student_vocab}). Online teacher logit KL distillation requires matching "
+                    "tokenizer/vocabulary sizes."
+                )
+            has_bitlinear_qat = any(
+                bool(getattr(m, "use_bitlinear", False) and getattr(m, "qat_enabled", False))
+                for m in resolved_teacher.modules()
+            )
+            if config.mixed_precision == "bf16" and not has_bitlinear_qat:
+                resolved_teacher = resolved_teacher.to(device=self.device, dtype=torch.bfloat16)
+            else:
+                resolved_teacher = resolved_teacher.to(device=self.device)
+            resolved_teacher.eval()
+            resolved_teacher.requires_grad_(False)
+            for p in resolved_teacher.parameters():
+                p.grad = None
+            self.teacher_model = resolved_teacher
 
         self.output_dir = Path(config.output_dir)
         self.output_dir.mkdir(parents=True, exist_ok=True)
@@ -386,6 +620,12 @@ class KerbalTrainer:
                 l1_ramp_steps=config.l1_ramp_steps,
             )
         )
+        self.anneal_start_step = (
+            int(config.anneal_start_step)
+            if config.anneal_start_step is not None
+            else int(self.scheduler.decay_start)
+        )
+        self._using_anneal_loader = False
 
         self.step = 0
         self.tokens_seen = 0
@@ -480,6 +720,13 @@ class KerbalTrainer:
             "optimizer": opt_state,
             "scheduler": self.scheduler.state_dict(),
             "dataloader": self.train_loader.state_dict() if hasattr(self.train_loader, "state_dict") else None,
+            "anneal_dataloader": (
+                self.anneal_loader.state_dict()
+                if self.anneal_loader is not None and hasattr(self.anneal_loader, "state_dict")
+                else None
+            ),
+            "anneal_active": bool(self._using_anneal_loader),
+            "anneal_start_step": int(self.anneal_start_step),
             "model_config": self.model_config_dict,
             "train_config": asdict(self.config),
             "rng_state": _capture_rng_state(),
@@ -498,9 +745,21 @@ class KerbalTrainer:
             self.scheduler.load_state_dict(payload["scheduler"])
         if payload.get("dataloader") is not None and hasattr(self.train_loader, "load_state_dict"):
             self.train_loader.load_state_dict(payload["dataloader"])
+        if (
+            self.anneal_loader is not None
+            and payload.get("anneal_dataloader") is not None
+            and hasattr(self.anneal_loader, "load_state_dict")
+        ):
+            self.anneal_loader.load_state_dict(payload["anneal_dataloader"])
         self.step = int(payload.get("step", 0))
         self.tokens_seen = int(payload.get("tokens_seen", 0))
         self.best_val_loss = float(payload.get("best_val_loss", float("inf")))
+        self._using_anneal_loader = bool(
+            payload.get(
+                "anneal_active",
+                self.anneal_loader is not None and self.step >= self.anneal_start_step,
+            )
+        )
         if payload.get("rng_state") is not None:
             _restore_rng_state(payload["rng_state"])
         return payload
@@ -530,29 +789,64 @@ class KerbalTrainer:
                     if callable(set_qat):
                         set_qat(sched_state.qat_factor)
 
+                    using_anneal = self.anneal_loader is not None and self.step >= self.anneal_start_step
+                    self._using_anneal_loader = using_anneal
+                    active_loader = self.anneal_loader if using_anneal else self.train_loader
+
                     self.optimizer.zero_grad(set_to_none=True)
                     step_start = time.monotonic()
                     accum_loss_t: Tensor | None = None
+                    accum_ce_t: Tensor | None = None
+                    accum_kl_t: Tensor | None = None
                     accum_tokens = 0
                     sparsity_sum_t: Tensor | None = None
                     sparsity_floats: list[float] = []
                     sparsity_tensor_count = 0
 
                     for _micro in range(self.config.grad_accum_steps):
-                        input_ids, labels = next(self.train_loader)
+                        input_ids, labels = next(active_loader)
                         input_ids = input_ids.to(self.device)
                         labels = labels.to(self.device)
-                        with _autocast_ctx(self.device, self.config.mixed_precision):
-                            out = self._call_model(input_ids, labels)
-                            ce_loss, aux_l1, sp = _extract_loss_and_aux(out, labels)
-                            total_loss = ce_loss
-                            if aux_l1 is not None and sched_state.l1_weight > 0.0:
-                                total_loss = total_loss + sched_state.l1_weight * aux_l1
-                            scaled_loss = total_loss / float(self.config.grad_accum_steps)
-                        scaled_loss.backward()
+                        if self.teacher_model is not None:
+                            with torch.no_grad(), _autocast_ctx(self.device, self.config.mixed_precision):
+                                teacher_out = self.teacher_model(input_ids)
+                            teacher_logits = _extract_logits(teacher_out)
+                            with _autocast_ctx(self.device, self.config.mixed_precision):
+                                out = self._call_model(input_ids, labels)
+                                student_logits = _extract_logits(out)
+                                aux_l1, sp = _extract_aux(out)
+                                primary_loss, ce_loss, kl_loss = compute_distillation_loss(
+                                    student_logits,
+                                    teacher_logits,
+                                    labels,
+                                    alpha=self.config.distill_alpha,
+                                    temperature=self.config.distill_temp,
+                                    topk=self.config.distill_topk,
+                                )
+                                total_loss = primary_loss
+                                if aux_l1 is not None and sched_state.l1_weight > 0.0:
+                                    total_loss = total_loss + sched_state.l1_weight * aux_l1
+                                scaled_loss = total_loss / float(self.config.grad_accum_steps)
+                            scaled_loss.backward()
 
-                        ce_det = ce_loss.detach()
-                        accum_loss_t = ce_det if accum_loss_t is None else accum_loss_t + ce_det
+                            loss_det = primary_loss.detach()
+                            ce_det = ce_loss.detach()
+                            kl_det = kl_loss.detach()
+                            accum_loss_t = loss_det if accum_loss_t is None else accum_loss_t + loss_det
+                            accum_ce_t = ce_det if accum_ce_t is None else accum_ce_t + ce_det
+                            accum_kl_t = kl_det if accum_kl_t is None else accum_kl_t + kl_det
+                        else:
+                            with _autocast_ctx(self.device, self.config.mixed_precision):
+                                out = self._call_model(input_ids, labels)
+                                ce_loss, aux_l1, sp = _extract_loss_and_aux(out, labels)
+                                total_loss = ce_loss
+                                if aux_l1 is not None and sched_state.l1_weight > 0.0:
+                                    total_loss = total_loss + sched_state.l1_weight * aux_l1
+                                scaled_loss = total_loss / float(self.config.grad_accum_steps)
+                            scaled_loss.backward()
+
+                            ce_det = ce_loss.detach()
+                            accum_loss_t = ce_det if accum_loss_t is None else accum_loss_t + ce_det
                         accum_tokens += int(labels.numel())
                         if isinstance(sp, Tensor):
                             sparsity_sum_t = sp if sparsity_sum_t is None else sparsity_sum_t + sp
@@ -599,10 +893,11 @@ class KerbalTrainer:
                             tokens_per_sec=tok_per_sec,
                             relu2_sparsity=self.last_sparsity,
                         )
-                        rec = {
+                        rec: dict[str, Any] = {
                             "type": "train",
                             "step": self.step,
                             "phase": sched_state.phase,
+                            "anneal_active": using_anneal,
                             "lr_mult": sched_state.lr_mult,
                             "qat_factor": sched_state.qat_factor,
                             "l1_weight": sched_state.l1_weight,
@@ -610,6 +905,9 @@ class KerbalTrainer:
                             "tokens_seen": self.tokens_seen,
                             **vitals,
                         }
+                        if accum_ce_t is not None and accum_kl_t is not None:
+                            rec["ce_loss"] = float(accum_ce_t.item()) / float(self.config.grad_accum_steps)
+                            rec["kl_loss"] = float(accum_kl_t.item()) / float(self.config.grad_accum_steps)
                         self._log_metrics(rec)
                     else:
                         self._pending_loss_t = accum_loss_t
@@ -689,6 +987,48 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--seq-len", type=int, default=2048)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument(
+        "--anneal-manifest",
+        type=str,
+        default=None,
+        help="Optional shard directory or manifest.json to swap to during WSD annealing/decay.",
+    )
+    parser.add_argument(
+        "--anneal-start-step",
+        type=int,
+        default=None,
+        help="Step to swap to --anneal-manifest (defaults to WSD decay_start = total_steps - decay_steps).",
+    )
+    parser.add_argument(
+        "--teacher-checkpoint",
+        type=str,
+        default=None,
+        help="Path to local Kerbal .pt checkpoint for frozen BF16 online logit distillation.",
+    )
+    parser.add_argument(
+        "--teacher-model",
+        type=str,
+        default=None,
+        help="HuggingFace CausalLM model ID/path for frozen BF16 online logit distillation.",
+    )
+    parser.add_argument(
+        "--distill-alpha",
+        type=float,
+        default=None,
+        help="KL distillation weight alpha in [0, 1] (default: 0.5).",
+    )
+    parser.add_argument(
+        "--distill-temp",
+        type=float,
+        default=None,
+        help="Distillation softmax temperature T > 0 (default: 2.0).",
+    )
+    parser.add_argument(
+        "--distill-topk",
+        type=int,
+        default=None,
+        help="Optional top-K teacher logits for memory-efficient KL distillation.",
+    )
     return parser
 
 
@@ -735,6 +1075,20 @@ def main(argv: list[str] | None = None) -> int:
     pre_cfg.batch_size = args.batch_size
     pre_cfg.seq_len = args.seq_len
     pre_cfg.seed = args.seed
+    if args.anneal_manifest is not None:
+        pre_cfg.anneal_manifest = args.anneal_manifest
+    if args.anneal_start_step is not None:
+        pre_cfg.anneal_start_step = args.anneal_start_step
+    if args.teacher_checkpoint is not None:
+        pre_cfg.teacher_checkpoint = args.teacher_checkpoint
+    if args.teacher_model is not None:
+        pre_cfg.teacher_model = args.teacher_model
+    if args.distill_alpha is not None:
+        pre_cfg.distill_alpha = args.distill_alpha
+    if args.distill_temp is not None:
+        pre_cfg.distill_temp = args.distill_temp
+    if args.distill_topk is not None:
+        pre_cfg.distill_topk = args.distill_topk
 
     train_loader = ShardDataLoader(
         args.data_dir,
