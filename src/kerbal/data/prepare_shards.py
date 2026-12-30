@@ -54,6 +54,38 @@ DEFAULT_HF_SOURCES: dict[str, dict[str, Any]] = {
     },
 }
 
+ANNEAL_DATA_MIX: dict[str, float] = {
+    "cosmopedia_v2": 0.45,
+    "opc_code": 0.35,
+    "finemath": 0.20,
+}
+
+ANNEAL_DATA_SOURCES: dict[str, dict[str, Any]] = {
+    "cosmopedia_v2": {
+        "path": "HuggingFaceTB/smollm-corpus",
+        "name": "cosmopedia-v2",
+        "split": "train",
+        "text_field": "text",
+    },
+    "opc_code": {
+        "path": "OpenCoder-LLM/opc-fineweb-code-corpus",
+        "name": None,
+        "split": "train",
+        "text_field": "text",
+    },
+    "finemath": {
+        "path": "HuggingFaceTB/finemath",
+        "name": "finemath-4plus",
+        "split": "train",
+        "text_field": "text",
+    },
+}
+
+DATA_PRESETS: dict[str, tuple[dict[str, float], dict[str, dict[str, Any]]]] = {
+    "default": (DEFAULT_DATA_MIX, DEFAULT_HF_SOURCES),
+    "anneal": (ANNEAL_DATA_MIX, ANNEAL_DATA_SOURCES),
+}
+
 
 @dataclass(frozen=True)
 class ShardMetadata:
@@ -320,7 +352,7 @@ def hf_source_iterators(
             "Install it or pass --synthetic for offline shard generation."
         ) from exc
 
-    specs = dict(DEFAULT_HF_SOURCES)
+    specs = {**DEFAULT_HF_SOURCES, **ANNEAL_DATA_SOURCES}
     if source_specs:
         for k, v in source_specs.items():
             specs[k] = dict(v)
@@ -413,7 +445,7 @@ def synthetic_source_iterators(
     for name in mix:
         if "code" in name or "star" in name:
             iterators[name] = _code_docs(num_docs_per_source)
-        elif "edu" in name or "web" in name:
+        elif "edu" in name or "web" in name or "cosmo" in name or "textbook" in name:
             iterators[name] = _edu_docs(num_docs_per_source)
         elif "math" in name:
             iterators[name] = _math_docs(num_docs_per_source)
@@ -717,10 +749,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--output-dir", type=str, required=True, help="Output shard directory.")
     parser.add_argument(
+        "--preset",
+        type=str,
+        choices=sorted(DATA_PRESETS.keys()),
+        default="default",
+        help="Dataset mix preset ('default' or 'anneal').",
+    )
+    parser.add_argument(
         "--mix",
         type=str,
-        default="starcoder2=0.50,fineweb_edu=0.35,finemath=0.15",
-        help="Source mix weights (e.g. 'starcoder2=0.50,fineweb_edu=0.35,finemath=0.15').",
+        default=None,
+        help="Override source mix weights (e.g. 'starcoder2=0.50,fineweb_edu=0.35,finemath=0.15').",
     )
     parser.add_argument("--max-tokens", type=int, default=16384, help="Total tokens to emit.")
     parser.add_argument(
@@ -757,7 +796,8 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 0
 
-    mix = parse_mix_spec(args.mix)
+    preset_mix, preset_sources = DATA_PRESETS[args.preset]
+    mix = parse_mix_spec(preset_mix if args.mix is None else args.mix)
     tokenizer = load_tokenizer(args.tokenizer, vocab_size=args.vocab_size)
     if args.synthetic:
         manifest = build_synthetic_shards(
@@ -770,7 +810,7 @@ def main(argv: list[str] | None = None) -> int:
             seed=args.seed,
         )
     else:
-        sources = hf_source_iterators(mix, seed=args.seed)
+        sources = hf_source_iterators(mix, source_specs=preset_sources, seed=args.seed)
         manifest = build_shards(
             output_dir=args.output_dir,
             tokenizer=tokenizer,
