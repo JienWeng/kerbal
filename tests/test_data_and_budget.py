@@ -10,6 +10,8 @@ from torch import nn
 
 from kerbal.data.dataloader import ShardDataLoader
 from kerbal.data.prepare_shards import (
+    DEFAULT_DATA_MIX,
+    DEFAULT_HF_SOURCES,
     FallbackTokenizer,
     build_synthetic_shards,
     verify_shard_manifest,
@@ -23,6 +25,32 @@ from kerbal.train.sft import (
     collate_sft_batch,
     format_chat_and_mask,
 )
+
+
+def test_default_hf_sources_and_mix() -> None:
+    assert DEFAULT_DATA_MIX == {
+        "starcoder2": 0.50,
+        "fineweb_edu": 0.35,
+        "finemath": 0.15,
+    }
+    assert DEFAULT_HF_SOURCES["starcoder2"] == {
+        "path": "OpenCoder-LLM/opc-fineweb-code-corpus",
+        "name": None,
+        "split": "train",
+        "text_field": "text",
+    }
+    assert DEFAULT_HF_SOURCES["fineweb_edu"] == {
+        "path": "HuggingFaceFW/fineweb-edu",
+        "name": "sample-10BT",
+        "split": "train",
+        "text_field": "text",
+    }
+    assert DEFAULT_HF_SOURCES["finemath"] == {
+        "path": "HuggingFaceTB/finemath",
+        "name": "finemath-4plus",
+        "split": "train",
+        "text_field": "text",
+    }
 
 
 def test_synthetic_shard_packing_and_manifest_verification(tmp_path: Path) -> None:

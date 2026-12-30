@@ -1,9 +1,9 @@
 """Streaming shard builder for Kerbal pre-training corpora.
 
 Supports the locked Code-heavy data mix by default:
-- ``starcoder2``: 50%
-- ``fineweb_edu``: 35%
-- ``finemath``: 15%
+- ``starcoder2``: 50% (``OpenCoder-LLM/opc-fineweb-code-corpus``)
+- ``fineweb_edu``: 35% (``HuggingFaceFW/fineweb-edu`` / ``sample-10BT``)
+- ``finemath``: 15% (``HuggingFaceTB/finemath`` / ``finemath-4plus``)
 
 Produces compact little-endian ``uint16`` ``.bin`` shards paired with a
 SHA-256-verified ``manifest.json``. Includes a deterministic ``--synthetic``
@@ -35,10 +35,10 @@ DEFAULT_DATA_MIX: dict[str, float] = {
 
 DEFAULT_HF_SOURCES: dict[str, dict[str, Any]] = {
     "starcoder2": {
-        "path": "bigcode/starcoder2data",
+        "path": "OpenCoder-LLM/opc-fineweb-code-corpus",
         "name": None,
         "split": "train",
-        "text_field": "content",
+        "text_field": "text",
     },
     "fineweb_edu": {
         "path": "HuggingFaceFW/fineweb-edu",
