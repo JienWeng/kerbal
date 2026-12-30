@@ -336,7 +336,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--cu-per-hour", type=float, default=1.96)
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--seq-len", type=int, default=512)
-    parser.add_argument("--device", type=str, default="auto")
+    parser.add_argument("--device", type=str, default="auto", help="Device: auto, cuda, xla, cpu.")
+    parser.add_argument("--compile", action="store_true", help="Enable torch.compile on CUDA.")
+    parser.add_argument(
+        "--grad-checkpointing",
+        action="store_true",
+        help="Enable per-block activation checkpointing to reduce VRAM/HBM usage.",
+    )
     parser.add_argument("--seed", type=int, default=42)
     return parser
 
@@ -361,6 +367,8 @@ def main(argv: list[str] | None = None) -> int:
         batch_size=args.batch_size,
         seq_len=args.seq_len,
         device=args.device,
+        compile_model=args.compile,
+        grad_checkpointing=args.grad_checkpointing,
     )
 
     def _model_factory(tc: SweepTrialConfig) -> nn.Module:

@@ -21,6 +21,7 @@ from kerbal.train.budget_guard import BudgetConfig, BudgetGuard, sync_to_drive
 from kerbal.train.muon import MuonAdamW
 from kerbal.train.scheduler import WSDScheduleConfig, WSDScheduler
 from kerbal.train.trainer import _atomic_torch_save, _autocast_ctx, resolve_device, set_global_seed
+from kerbal.train.xla_utils import is_xla_device, state_dict_to_cpu, xla_sync
 
 ROLE_PREFIXES: dict[str, str] = {
     "system": "<|system|>\n",
@@ -230,13 +231,17 @@ def collate_sft_batch(
     *,
     pad_id: int = 0,
     max_seq_len: int | None = None,
+    pad_to_max_len: bool = False,
 ) -> tuple[Tensor, Tensor]:
     """Pad variable-length SFT examples (`input_ids` with ``pad_id``, `labels` with ``-100``)."""
     if not batch:
         raise ValueError("Cannot collate an empty SFT batch.")
-    target_len = max(len(x) for x, _y in batch)
-    if max_seq_len is not None:
-        target_len = min(target_len, int(max_seq_len))
+    if pad_to_max_len and max_seq_len is not None:
+        target_len = int(max_seq_len)
+    else:
+        target_len = max(len(x) for x, _y in batch)
+        if max_seq_len is not None:
+            target_len = min(target_len, int(max_seq_len))
 
     bsz = len(batch)
     input_ids = torch.full((bsz, target_len), int(pad_id), dtype=torch.long)
@@ -270,6 +275,8 @@ class SFTConfig:
     grad_clip_norm: float = 1.0
     mixed_precision: str = "bf16"
     device: str = "auto"
+    compile_model: bool = False
+    grad_checkpointing: bool = False
     seed: int = 42
     max_steps: int | None = None
     max_minutes: float | None = None
@@ -296,8 +303,18 @@ class SFTTrainer:
     ) -> None:
         self.config = config
         self.device = resolve_device(config.device)
+        self._is_xla = is_xla_device(self.device)
+        if self.device.type == "cuda":
+            torch.set_float32_matmul_precision("high")
         set_global_seed(config.seed)
         self.model = model.to(self.device)
+        set_gc = getattr(self.model, "set_gradient_checkpointing", None)
+        if callable(set_gc):
+            set_gc(bool(config.grad_checkpointing))
+        if config.compile_model and self.device.type == "cuda":
+            self._forward_model: nn.Module = torch.compile(self.model)  # type: ignore[assignment]
+        else:
+            self._forward_model = self.model
         self.dataset = dataset
         self.pad_id = int(pad_id)
         self.output_dir = Path(config.output_dir)
@@ -342,9 +359,9 @@ class SFTTrainer:
 
     def _masked_loss(self, input_ids: Tensor, labels: Tensor) -> Tensor:
         try:
-            out = self.model(input_ids, labels=labels)
+            out = self._forward_model(input_ids, labels=labels)
         except TypeError:
-            out = self.model(input_ids)
+            out = self._forward_model(input_ids)
 
         if isinstance(out, dict):
             logits = out.get("logits")
@@ -367,11 +384,17 @@ class SFTTrainer:
     def save_checkpoint(self, tag: str = "sft_latest", *, reason: str | None = None) -> Path:
         ckpt_dir = self.output_dir / "checkpoints"
         ckpt_dir.mkdir(parents=True, exist_ok=True)
+        model_state = self.model.state_dict()
+        opt_state = self.optimizer.state_dict()
+        if self._is_xla:
+            xla_sync()
+            model_state = state_dict_to_cpu(model_state)
+            opt_state = state_dict_to_cpu(opt_state)
         payload = {
             "step": self.step,
             "stop_reason": reason,
-            "model": self.model.state_dict(),
-            "optimizer": self.optimizer.state_dict(),
+            "model": model_state,
+            "optimizer": opt_state,
             "scheduler": self.scheduler.state_dict(),
             "sft_config": asdict(self.config),
         }
@@ -383,12 +406,17 @@ class SFTTrainer:
 
     def train(self) -> dict[str, Any]:
         """Run assistant-masked SFT under ``BudgetGuard``."""
+        eff_batch_size = min(self.config.batch_size, max(1, len(self.dataset)))
         loader = DataLoader(
             self.dataset,
-            batch_size=min(self.config.batch_size, max(1, len(self.dataset))),
+            batch_size=eff_batch_size,
             shuffle=True,
+            drop_last=self._is_xla and len(self.dataset) >= eff_batch_size,
             collate_fn=lambda b: collate_sft_batch(
-                b, pad_id=self.pad_id, max_seq_len=self.config.max_seq_len
+                b,
+                pad_id=self.pad_id,
+                max_seq_len=self.config.max_seq_len,
+                pad_to_max_len=self._is_xla,
             ),
         )
         data_iter = iter(loader)
@@ -406,7 +434,7 @@ class SFTTrainer:
 
                 self.scheduler.apply(self.optimizer, self.step)
                 self.optimizer.zero_grad(set_to_none=True)
-                step_loss = 0.0
+                step_loss_t: Tensor | None = None
                 for _ in range(self.config.grad_accum_steps):
                     try:
                         input_ids, labels = next(data_iter)
@@ -416,17 +444,25 @@ class SFTTrainer:
 
                     input_ids = input_ids.to(self.device)
                     labels = labels.to(self.device)
-                    if not bool((labels != IGNORE_INDEX).any().item()):
+                    if not self._is_xla and not bool((labels != IGNORE_INDEX).any().item()):
                         continue
                     with _autocast_ctx(self.device, self.config.mixed_precision):
                         loss = self._masked_loss(input_ids, labels)
                         (loss / float(self.config.grad_accum_steps)).backward()
-                    step_loss += float(loss.detach().item()) / float(self.config.grad_accum_steps)
+                    loss_det = loss.detach()
+                    step_loss_t = loss_det if step_loss_t is None else step_loss_t + loss_det
 
                 if self.config.grad_clip_norm > 0.0:
                     torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.config.grad_clip_norm)
                 self.optimizer.step()
+                if self._is_xla:
+                    xla_sync()
                 self.step += 1
+                step_loss = (
+                    float(step_loss_t.item()) / float(self.config.grad_accum_steps)
+                    if step_loss_t is not None
+                    else 0.0
+                )
                 self.loss_history.append(step_loss)
 
         elapsed = max(1e-9, time.monotonic() - start)
@@ -483,7 +519,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-seq-len", type=int, default=2048)
     parser.add_argument("--colab-unassign-on-exit", action="store_true")
     parser.add_argument("--drive-sync-dir", type=str, default=None)
-    parser.add_argument("--device", type=str, default="auto")
+    parser.add_argument("--device", type=str, default="auto", help="Device: auto, cuda, xla, cpu.")
+    parser.add_argument("--compile", action="store_true", help="Enable torch.compile on CUDA.")
+    parser.add_argument(
+        "--grad-checkpointing",
+        action="store_true",
+        help="Enable per-block activation checkpointing to reduce VRAM/HBM usage.",
+    )
     parser.add_argument("--seed", type=int, default=42)
     return parser
 
@@ -526,6 +568,8 @@ def main(argv: list[str] | None = None) -> int:
         colab_unassign_on_exit=args.colab_unassign_on_exit,
         drive_sync_dir=args.drive_sync_dir,
         device=args.device,
+        compile_model=args.compile,
+        grad_checkpointing=args.grad_checkpointing,
         seed=args.seed,
     )
     trainer = SFTTrainer(model, dataset, sft_cfg, pad_id=int(getattr(tokenizer, "pad_id", 0)))
