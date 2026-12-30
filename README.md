@@ -51,17 +51,18 @@ kerbal autoresearch --config configs/nano_150m.yaml --data-dir data/shards --out
 
 ## Wave 2 GPU Verification (Google Colab `G4` / `L4`)
 
-Run the self-contained Wave 2 verification, 1-minute `nano-150m` QAT smoke train, `.bitbin` export, and `bench_e2e` (`tok/s`, VRAM, NVML `mJ/token` vs BF16) script in a single Colab cell:
+Install the Colab extras (including `ninja` so `tritcore`'s CUDA C++/PTX JIT builds out of the box), then run the self-contained Wave 2 verification, 1-minute `nano-150m` QAT smoke train, `.bitbin` export, and `bench_e2e` (`tok/s`, VRAM, NVML `mJ/token` vs BF16) script in a single Colab cell:
 
 ```bash
+pip install -e ".[colab]"
 python scripts/colab_wave2_verify.py \
-  --config configs/nano_150m.yaml \
+  --config nano-150m \
   --out-dir out/wave2_verify \
   --smoke-minutes 1.0 \
   --context-lengths 2048,32768
 ```
 
-Pass `--unassign-on-exit` on Colab to automatically release the runtime in the `finally` block after writing `out/wave2_verify/wave2_report.json`.
+`--config` accepts either a preset shorthand (`nano-150m`, `mini-500m`, `base-1.5b`) or an explicit YAML path (`configs/nano_150m.yaml`). Pass `--unassign-on-exit` on Colab to automatically release the runtime in the `finally` block after writing `out/wave2_verify/wave2_report.json`.
 
 ## Testing & Linting
 

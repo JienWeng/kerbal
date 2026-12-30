@@ -144,6 +144,7 @@ class KerbalEngine:
         tokenizer: Any | None = None,
         runtime_format: TernaryFormat = "BP2_200",
         device: str | torch.device | None = None,
+        dtype: torch.dtype | None = None,
         use_cuda_graph: bool = True,
         verify: bool = True,
     ) -> KerbalEngine:
@@ -163,6 +164,7 @@ class KerbalEngine:
             tokenizer=tokenizer,
             model_config=bundle.get("model_config"),
             device=target_device,
+            dtype=dtype,
             use_cuda_graph=use_cuda_graph,
         )
 
@@ -252,7 +254,12 @@ class KerbalEngine:
             warmup_stream = torch.cuda.Stream(device=self.device)
             warmup_stream.wait_stream(torch.cuda.current_stream(device=self.device))
             with torch.cuda.stream(warmup_stream):
-                _out_logits, _ = self._forward_step(static_in, cache)
+                for _ in range(3):
+                    if hasattr(cache, "reset"):
+                        cache.reset()
+                    _out_logits, _ = self._forward_step(static_in, cache)
+                if hasattr(cache, "reset"):
+                    cache.reset()
             torch.cuda.current_stream(device=self.device).wait_stream(warmup_stream)
 
             graph = torch.cuda.CUDAGraph()
@@ -292,6 +299,8 @@ class KerbalEngine:
         ):
             self._graph_static_input.copy_(next_token)
             self._graph.replay()
+            if cache is not None and isinstance(getattr(cache, "seq_pos", None), int):
+                cache.seq_pos += 1
             return self._graph_static_logits[:, -1, :].clone(), cache
         logits, cache = self._forward_step(next_token, cache)
         return logits[:, -1, :], cache
@@ -322,8 +331,8 @@ class KerbalEngine:
         # Capture single-graph CUDA-Graph decode runner on CUDA before live prefill
         # so warmup/capture steps never corrupt the active request cache.
         if cfg.use_cuda_graph and self.device.type == "cuda" and torch.cuda.is_available():
-            captured = self._maybe_capture_cuda_graph(batch_size, cache)
-            if captured and cache is not None and hasattr(cache, "reset"):
+            self._maybe_capture_cuda_graph(batch_size, cache)
+            if cache is not None and hasattr(cache, "reset"):
                 cache.reset()
         else:
             self.used_cuda_graph = False

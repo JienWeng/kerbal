@@ -25,6 +25,14 @@ dev = [
     "pytest>=8.0",
     "ruff>=0.6",
 ]
+cuda = [
+    "ninja>=1.11",
+]
+colab = [
+    "ninja>=1.11",
+    "pytest>=8.0",
+    "pynvml>=11.5",
+]
 
 [project.scripts]
 kerbal = "kerbal.infer.cli:main"

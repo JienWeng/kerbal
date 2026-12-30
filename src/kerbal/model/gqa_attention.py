@@ -116,7 +116,9 @@ class GQAAttention(nn.Module):
         if cache is None:
             k_full = k.repeat_interleave(self.n_rep, dim=1) if self.n_rep > 1 else k
             v_full = v.repeat_interleave(self.n_rep, dim=1) if self.n_rep > 1 else v
-            attn_out = F.scaled_dot_product_attention(q, k_full, v_full, is_causal=True)
+            q_sdpa = q.to(k_full.dtype)
+            v_full = v_full.to(k_full.dtype)
+            attn_out = F.scaled_dot_product_attention(q_sdpa, k_full, v_full, is_causal=True)
         else:
             if layer_idx is None:
                 raise ValueError("layer_idx is required when cache is provided")
@@ -129,14 +131,18 @@ class GQAAttention(nn.Module):
                     k_full = k_buf.repeat_interleave(self.n_rep, dim=1) if self.n_rep > 1 else k_buf
                     v_full = v_buf.repeat_interleave(self.n_rep, dim=1) if self.n_rep > 1 else v_buf
                     mask = (cache.positions_arange <= cache.pos_tensor).view(1, 1, 1, -1)
-                    attn_out = F.scaled_dot_product_attention(q, k_full, v_full, attn_mask=mask)
+                    q_sdpa = q.to(k_full.dtype)
+                    v_full = v_full.to(k_full.dtype)
+                    attn_out = F.scaled_dot_product_attention(q_sdpa, k_full, v_full, attn_mask=mask)
                 else:
                     end_pos = cache.seq_pos + 1
                     k_slice = k_buf[:, :, :end_pos, :]
                     v_slice = v_buf[:, :, :end_pos, :]
                     k_full = k_slice.repeat_interleave(self.n_rep, dim=1) if self.n_rep > 1 else k_slice
                     v_full = v_slice.repeat_interleave(self.n_rep, dim=1) if self.n_rep > 1 else v_slice
-                    attn_out = F.scaled_dot_product_attention(q, k_full, v_full, is_causal=False)
+                    q_sdpa = q.to(k_full.dtype)
+                    v_full = v_full.to(k_full.dtype)
+                    attn_out = F.scaled_dot_product_attention(q_sdpa, k_full, v_full, is_causal=False)
             else:
                 start_pos = cache.seq_pos
                 end_pos = start_pos + t
@@ -145,14 +151,16 @@ class GQAAttention(nn.Module):
                 v_slice = v_buf[:, :, :end_pos, :]
                 k_full = k_slice.repeat_interleave(self.n_rep, dim=1) if self.n_rep > 1 else k_slice
                 v_full = v_slice.repeat_interleave(self.n_rep, dim=1) if self.n_rep > 1 else v_slice
+                q_sdpa = q.to(k_full.dtype)
+                v_full = v_full.to(k_full.dtype)
                 if start_pos == 0:
-                    attn_out = F.scaled_dot_product_attention(q, k_full, v_full, is_causal=True)
+                    attn_out = F.scaled_dot_product_attention(q_sdpa, k_full, v_full, is_causal=True)
                 else:
                     q_pos = torch.arange(start_pos, end_pos, device=x.device).unsqueeze(-1)
                     k_pos = torch.arange(0, end_pos, device=x.device).unsqueeze(0)
                     causal_mask = (k_pos <= q_pos).view(1, 1, t, end_pos)
                     attn_out = F.scaled_dot_product_attention(
-                        q, k_full, v_full, attn_mask=causal_mask
+                        q_sdpa, k_full, v_full, attn_mask=causal_mask
                     )
 
         attn_flat = attn_out.transpose(1, 2).contiguous().view(b, t, self.d_model)

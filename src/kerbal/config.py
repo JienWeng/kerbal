@@ -76,12 +76,44 @@ def _coerce_fields(
     return out
 
 
+PRESET_CONFIG_FILES: dict[str, str] = {
+    "nano_150m": "nano_150m.yaml",
+    "mini_500m": "mini_500m.yaml",
+    "base_1_5b": "base_1_5b.yaml",
+}
+
+
+def resolve_config_path(path: str | Path) -> Path:
+    """Resolve a YAML config path or preset shorthand (e.g. ``nano-150m``)."""
+    candidate = Path(path)
+    if candidate.is_file():
+        return candidate
+
+    raw_key = str(path).strip().lower()
+    for suffix in (".yaml", ".yml"):
+        if raw_key.endswith(suffix):
+            raw_key = raw_key[: -len(suffix)]
+            break
+    normalized = raw_key.replace("-", "_").replace(".", "_")
+    preset_file = PRESET_CONFIG_FILES.get(normalized)
+    if preset_file is not None:
+        repo_configs = Path(__file__).resolve().parents[2] / "configs" / preset_file
+        if repo_configs.is_file():
+            return repo_configs
+        cwd_configs = Path("configs") / preset_file
+        if cwd_configs.is_file():
+            return cwd_configs
+
+    return candidate
+
+
 def _read_yaml_dict(path: str | Path) -> dict[str, Any]:
-    data = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
+    resolved = resolve_config_path(path)
+    data = yaml.safe_load(resolved.read_text(encoding="utf-8"))
     if data is None:
         return {}
     if not isinstance(data, dict):
-        raise TypeError(f"Expected YAML mapping in {path}, got {type(data).__name__}")
+        raise TypeError(f"Expected YAML mapping in {resolved}, got {type(data).__name__}")
     return data
 
 

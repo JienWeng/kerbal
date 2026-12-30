@@ -489,6 +489,69 @@ def _transcode_packed(packed: dict[str, Any], target_fmt: str) -> dict[str, Any]
     raise ValueError(f"Unsupported runtime packed format: {target_fmt!r}")
 
 
+def _forward_double_sparse_graph_safe(mod: Any, x: Tensor) -> Tensor:
+    """CUDA-Graph-safe forward for tritcore's DoubleSparseBitLinear (skips .item() sync)."""
+    from tritcore.kernels.cuda_ptx import build_activation_block_mask_ptx, ds_bp2_gemv_ptx
+    from tritcore.kernels.ref_ops import quant_act_int8_absmax, rmsnorm_ref
+    from tritcore.kernels.triton_double_sparse import (
+        build_activation_block_mask,
+        triton_double_sparse,
+    )
+
+    out_dtype = x.dtype if x.is_floating_point() else torch.float32
+    act = relu_squared(x) if mod.apply_relu2 else x
+    if mod.subln:
+        act = rmsnorm_ref(act, mod.subln_weight, eps=mod.eps)
+
+    x_int8, scale_x = quant_act_int8_absmax(act, eps=1e-5)
+    batch_size = x_int8.reshape(-1, mod.in_features).shape[0]
+    chosen = mod._resolve_backend(x_int8, batch_size)
+    mod.last_backend = chosen
+
+    if chosen == "cuda_ptx":
+        block_mask = build_activation_block_mask_ptx(x_int8)
+        return ds_bp2_gemv_ptx(
+            x_int8,
+            scale_x,
+            mod.packed_weight,
+            block_mask,
+            bias=mod.bias,
+            out_dtype=out_dtype,
+        )
+
+    block_mask = build_activation_block_mask(x_int8, block_k=mod.block_k)
+    if chosen == "ref":
+        from tritcore.format.bitpack import unpack_bp2
+        from tritcore.kernels.ref_ops import double_sparse_ternary_ref
+
+        w_q = unpack_bp2(mod.packed_weight).to(x_int8.device)
+        lead_shape = x_int8.shape[:-1]
+        b = x_int8.reshape(-1, mod.in_features).shape[0]
+        y_unit = double_sparse_ternary_ref(
+            x_int8.reshape(b, mod.in_features),
+            w_q,
+            mod.scales.to(x_int8.device),
+            block_k=mod.block_k,
+            group_size=mod.group_size,
+            bias=None,
+            out_dtype=torch.float32,
+        )
+        y = y_unit * scale_x.reshape(b, 1).float()
+        if mod.bias is not None:
+            y = y + mod.bias.to(x_int8.device).float().view(1, -1)
+        return y.to(out_dtype).reshape(*lead_shape, mod.out_features)
+
+    return triton_double_sparse(
+        x_int8,
+        scale_x,
+        mod.packed_weight,
+        block_mask,
+        block_k=mod.block_k,
+        bias=mod.bias,
+        out_dtype=out_dtype,
+    )
+
+
 class KerbalBitLinear(nn.Module):
     """1.58-bit ternary linear layer backed by ``tritcore`` with pure-PyTorch fallback."""
 
@@ -555,6 +618,13 @@ class KerbalBitLinear(nn.Module):
 
     def forward(self, x: Tensor) -> Tensor:
         if self._packed_module is not None:
+            if (
+                _tc_double_sparse_cls is not None
+                and isinstance(self._packed_module, _tc_double_sparse_cls)
+                and x.is_cuda
+                and torch.cuda.is_current_stream_capturing()
+            ):
+                return _forward_double_sparse_graph_safe(self._packed_module, x)
             return self._packed_module(x)
 
         if not self.use_bitlinear or not self.qat_enabled:
