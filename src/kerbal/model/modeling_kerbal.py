@@ -126,6 +126,8 @@ class KerbalForCausalLM(nn.Module):
             cache.advance(t)
 
         x = self.norm(x)
+        if x.dtype != self.lm_head.weight.dtype:
+            x = x.to(self.lm_head.weight.dtype)
         logits = self.lm_head(x)
 
         n_layers = float(len(self.layers))

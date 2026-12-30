@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import platform
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -27,6 +28,28 @@ from kerbal.train.budget_guard import BudgetConfig, unassign_colab_runtime
 from kerbal.train.trainer import KerbalTrainer, PretrainConfig
 
 
+def _ensure_ninja() -> dict[str, Any]:
+    """Ensure ``ninja`` is available on PATH so tritcore CUDA PTX JIT compiles out of the box."""
+    existing = shutil.which("ninja")
+    if existing is not None:
+        return {"available": True, "path": existing, "installed_now": False, "error": None}
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-m", "pip", "install", "-q", "ninja"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=120,
+        )
+        found = shutil.which("ninja")
+        if proc.returncode == 0 and found is not None:
+            return {"available": True, "path": found, "installed_now": True, "error": None}
+        err = (proc.stderr or proc.stdout).strip() or f"pip exited with code {proc.returncode}"
+        return {"available": found is not None, "path": found, "installed_now": False, "error": err}
+    except Exception as exc:
+        return {"available": False, "path": None, "installed_now": False, "error": str(exc)}
+
+
 def _probe_environment() -> dict[str, Any]:
     info: dict[str, Any] = {
         "python": platform.python_version(),
@@ -36,8 +59,10 @@ def _probe_environment() -> dict[str, Any]:
         "gpu_smi": None,
         "gpu_name": None,
         "gpu_vram_gb": None,
+        "ninja": shutil.which("ninja"),
         "triton": None,
         "tritcore": None,
+        "tritcore_cuda_ptx": False,
         "pynvml": False,
     }
     try:
@@ -73,6 +98,13 @@ def _probe_environment() -> dict[str, Any]:
         info["tritcore"] = getattr(tritcore, "__version__", "installed")
     except ImportError:
         info["tritcore"] = None
+
+    try:
+        from tritcore.kernels.cuda_ptx import has_cuda_ptx
+
+        info["tritcore_cuda_ptx"] = bool(has_cuda_ptx())
+    except Exception:
+        info["tritcore_cuda_ptx"] = False
 
     try:
         import pynvml  # noqa: F401
@@ -155,22 +187,48 @@ def _run_cuda_checks(model_cfg: ModelConfig, tmp_dir: Path) -> dict[str, Any]:
     engine = KerbalEngine.from_bitbin(
         bitbin_path, runtime_format="BP2_200", device=device, use_cuda_graph=True
     )
+    eager_engine = KerbalEngine.from_bitbin(
+        bitbin_path, runtime_format="BP2_200", device=device, use_cuda_graph=False
+    )
     prompt = torch.randint(0, tiny_cfg.vocab_size, (1, 24), device=device, dtype=torch.long)
     gen_cfg = GenerationConfig(max_new_tokens=16, temperature=0.0, use_cuda_graph=True)
+    eager_cfg = GenerationConfig(max_new_tokens=16, temperature=0.0, use_cuda_graph=False)
     gen_ids = engine.generate(prompt, gen_config=gen_cfg)
+    eager_cached_ids = eager_engine.generate(prompt, gen_config=eager_cfg)
+    exact_match = bool(torch.equal(gen_ids, eager_cached_ids))
 
-    eager_ids = prompt.clone()
+    # Also check FP32-cache CUDA-Graph decode against stateless FP32 eager forward.
+    fp32_engine = KerbalEngine.from_bitbin(
+        bitbin_path,
+        runtime_format="BP2_200",
+        device=device,
+        dtype=torch.float32,
+        use_cuda_graph=True,
+    )
+    gen_ids_fp32 = fp32_engine.generate(prompt, gen_config=gen_cfg)
+    stateless_ids = prompt.clone()
     with torch.no_grad():
         for _ in range(16):
-            logits = engine.model(eager_ids)["logits"]
-            eager_ids = torch.cat([eager_ids, logits[:, -1, :].argmax(dim=-1, keepdim=True)], dim=-1)
-    exact_match = bool(torch.equal(gen_ids, eager_ids))
+            logits = fp32_engine.model(stateless_ids)["logits"]
+            stateless_ids = torch.cat(
+                [stateless_ids, logits[:, -1, :].argmax(dim=-1, keepdim=True)], dim=-1
+            )
+    exact_match_stateless_fp32 = bool(torch.equal(gen_ids_fp32, stateless_ids))
     results["bitbin_cuda_graph_decode"] = {
         "sha256": hdr.sha256,
         "used_cuda_graph": engine.used_cuda_graph,
         "cuda_graph_fallback_reason": engine._cuda_graph_fallback_reason,
         "exact_match_vs_eager_packed": exact_match,
+        "exact_match_vs_stateless_fp32": exact_match_stateless_fp32,
     }
+    if not engine.used_cuda_graph or not exact_match or not exact_match_stateless_fp32:
+        raise AssertionError(
+            "CUDA-Graph .bitbin decode check failed: "
+            f"used_cuda_graph={engine.used_cuda_graph}, "
+            f"exact_match_vs_eager_packed={exact_match}, "
+            f"exact_match_vs_stateless_fp32={exact_match_stateless_fp32}, "
+            f"fallback={engine._cuda_graph_fallback_reason!r}"
+        )
 
     # 3. 32k context HybridCache VRAM scaling on CUDA.
     c_2k = HybridCache.allocate(model_cfg, batch_size=1, max_seq_len=2048, device=device, dtype=torch.bfloat16)
@@ -310,13 +368,23 @@ def build_arg_parser() -> argparse.ArgumentParser:
         prog="colab-wave2-verify",
         description="Run Kerbal Wave 2 GPU verification, smoke training, and e2e benchmarks.",
     )
-    parser.add_argument("--config", type=str, default="configs/nano_150m.yaml")
+    parser.add_argument(
+        "--config",
+        type=str,
+        default="configs/nano_150m.yaml",
+        help="Path to YAML config or preset shorthand (e.g. nano-150m, mini-500m, base-1.5b).",
+    )
     parser.add_argument("--out-dir", type=str, default="out/wave2_verify")
     parser.add_argument("--smoke-minutes", type=float, default=1.0)
     parser.add_argument("--smoke-max-steps", type=int, default=20)
     parser.add_argument("--context-lengths", type=str, default="2048,32768")
     parser.add_argument("--decode-tokens", type=int, default=32)
     parser.add_argument("--skip-pytest", action="store_true")
+    parser.add_argument(
+        "--no-install-ninja",
+        action="store_true",
+        help="Do not auto-install ninja via pip if missing on a CUDA runtime.",
+    )
     parser.add_argument("--device", type=str, default="auto")
     parser.add_argument("--unassign-on-exit", action="store_true")
     return parser
@@ -340,6 +408,10 @@ def main(argv: list[str] | None = None) -> int:
     exit_code = 0
 
     try:
+        if torch.cuda.is_available() and not args.no_install_ninja and shutil.which("ninja") is None:
+            ninja_setup = _ensure_ninja()
+            print(f"=== Ninja setup: {json.dumps(ninja_setup, sort_keys=True)} ===")
+
         report["env"] = _probe_environment()
         print("=== Environment ===")
         print(json.dumps(report["env"], indent=2, sort_keys=True))
