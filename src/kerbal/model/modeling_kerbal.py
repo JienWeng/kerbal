@@ -9,6 +9,7 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
+from torch.utils.checkpoint import checkpoint as grad_checkpoint
 
 from kerbal.config import ModelConfig
 from kerbal.model.block import KerbalBlock
@@ -37,6 +38,7 @@ class KerbalForCausalLM(nn.Module):
         if config.tie_word_embeddings:
             self.lm_head.weight = self.embed_tokens.weight
 
+        self.gradient_checkpointing: bool = False
         self.reset_parameters()
 
     def reset_parameters(self) -> None:
@@ -87,6 +89,10 @@ class KerbalForCausalLM(nn.Module):
         """Enable QAT when ``factor > 0`` (integrates with WSD ``qat_warmup_steps``)."""
         self.set_qat_enabled(float(factor) > 0.0)
 
+    def set_gradient_checkpointing(self, enabled: bool) -> None:
+        """Enable or disable per-block activation checkpointing during training."""
+        self.gradient_checkpointing = bool(enabled)
+
     def num_parameters(self, non_embedding: bool = False) -> int:
         """Count unique parameters (deduplicating tied embeddings)."""
         seen: set[int] = set()
@@ -117,8 +123,12 @@ class KerbalForCausalLM(nn.Module):
 
         aux_l1_sum: Tensor | None = None
         sparsity_sum: Tensor | None = None
+        use_ckpt = self.gradient_checkpointing and self.training and cache is None
         for block in self.layers:
-            x, aux_l1, sparsity = block(x, cache=cache)
+            if use_ckpt:
+                x, aux_l1, sparsity = grad_checkpoint(block, x, use_reentrant=False)
+            else:
+                x, aux_l1, sparsity = block(x, cache=cache)
             aux_l1_sum = aux_l1 if aux_l1_sum is None else aux_l1_sum + aux_l1
             sparsity_sum = sparsity if sparsity_sum is None else sparsity_sum + sparsity
 

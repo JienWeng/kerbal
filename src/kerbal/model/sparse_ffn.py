@@ -637,7 +637,7 @@ class KerbalBitLinear(nn.Module):
                 f"(got {self.weight.dtype})"
             )
 
-        if HAS_TRITCORE and _tc_bitlinear_ste_ref is not None:
+        if HAS_TRITCORE and _tc_bitlinear_ste_ref is not None and not torch.compiler.is_compiling():
             use_triton = (
                 _tc_fused_bitlinear_qat is not None
                 and _tc_has_triton is not None

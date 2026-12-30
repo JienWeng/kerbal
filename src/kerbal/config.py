@@ -243,6 +243,8 @@ class TrainConfig:
     out_dir: str = "out"
     drive_sync_dir: str | None = None
     seed: int = 42
+    compile_model: bool = False
+    grad_checkpointing: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize configuration to a plain dictionary."""
@@ -276,6 +278,7 @@ class TrainConfig:
                 "grad_clip",
                 "max_minutes",
             },
+            bool_fields={"compile_model", "grad_checkpointing"},
             allowed_fields=set(cls.__dataclass_fields__.keys()),
             cls_name="TrainConfig",
         )

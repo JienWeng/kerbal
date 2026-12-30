@@ -20,6 +20,14 @@ from kerbal.train.sft import (
     normalize_messages,
 )
 from kerbal.train.trainer import KerbalTrainer, LiveVitals, PretrainConfig
+from kerbal.train.xla_utils import (
+    get_xla_device,
+    has_xla,
+    is_xla_device,
+    resolve_device,
+    state_dict_to_cpu,
+    xla_sync,
+)
 
 __all__ = [
     "IGNORE_INDEX",
@@ -38,10 +46,16 @@ __all__ = [
     "WSDScheduler",
     "collate_sft_batch",
     "format_chat_and_mask",
+    "get_xla_device",
+    "has_xla",
+    "is_xla_device",
     "load_sft_records",
     "newton_schulz_5",
     "normalize_messages",
     "partition_parameters",
+    "resolve_device",
+    "state_dict_to_cpu",
     "sync_to_drive",
     "unassign_colab_runtime",
+    "xla_sync",
 ]

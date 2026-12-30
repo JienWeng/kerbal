@@ -8,12 +8,14 @@ to 2D hidden ``BitLinear`` weight matrices and decoupled AdamW to embeddings,
 from __future__ import annotations
 
 import math
+from collections import defaultdict
 from collections.abc import Iterable, Mapping
 from typing import Any, Literal
 
 import torch
 from torch import Tensor, nn
 from torch.optim import Optimizer
+from torch.optim import _functional as opt_F
 
 RMSScaleMode = Literal["aspect_ratio", "moonlight", "none"]
 
@@ -41,22 +43,18 @@ def newton_schulz_5(
 
     Uses the Keller Jordan Muon quintic coefficients ``(3.4445, -4.7750, 2.0315)``.
     Safely handles rectangular matrices (transposing when ``rows > cols``) and
-    returns zeros when given an all-zero matrix.
+    returns zeros when given an all-zero matrix without host-device syncs.
     """
     if G.ndim != 2:
         raise ValueError(f"newton_schulz_5 expects a 2D tensor, got shape {tuple(G.shape)}")
     if steps <= 0:
         raise ValueError(f"steps must be positive, got {steps}")
 
-    run_bf16 = G.is_cuda if use_bf16 is None else bool(use_bf16)
+    run_bf16 = G.device.type in ("cuda", "xla") if use_bf16 is None else bool(use_bf16)
     compute_dtype = torch.bfloat16 if run_bf16 else torch.float32
 
     X = G.detach().to(dtype=compute_dtype)
     if X.numel() == 0:
-        return torch.zeros_like(X)
-
-    norm_f32 = G.detach().float().norm()
-    if float(norm_f32.item()) == 0.0:
         return torch.zeros_like(X)
 
     a, b, c = (3.4445, -4.7750, 2.0315)
@@ -64,6 +62,7 @@ def newton_schulz_5(
     if transposed:
         X = X.T.contiguous()
 
+    # Dividing by (norm + eps) preserves exact zeros for all-zero inputs without .item() sync.
     X = X / (X.norm() + eps)
     for _ in range(steps):
         A = X @ X.T
@@ -72,6 +71,37 @@ def newton_schulz_5(
 
     if transposed:
         X = X.T
+    return X.contiguous()
+
+
+def _newton_schulz_5_batched(
+    G: Tensor,
+    steps: int = 5,
+    eps: float = 1e-7,
+    use_bf16: bool | None = None,
+) -> Tensor:
+    """Batched 5-step quintic Newton-Schulz for ``[N, R, C]`` matrices of identical shape."""
+    run_bf16 = G.device.type in ("cuda", "xla") if use_bf16 is None else bool(use_bf16)
+    compute_dtype = torch.bfloat16 if run_bf16 else torch.float32
+
+    X = G.detach().to(dtype=compute_dtype)
+    if X.numel() == 0:
+        return torch.zeros_like(X)
+
+    a, b, c = (3.4445, -4.7750, 2.0315)
+    transposed = X.size(-2) > X.size(-1)
+    if transposed:
+        X = X.transpose(-1, -2).contiguous()
+
+    norms = X.flatten(1).norm(dim=-1).view(-1, 1, 1)
+    X = X / (norms + eps)
+    for _ in range(steps):
+        A = torch.bmm(X, X.transpose(-1, -2))
+        B = b * A + c * torch.bmm(A, A)
+        X = a * X + torch.bmm(B, X)
+
+    if transposed:
+        X = X.transpose(-1, -2)
     return X.contiguous()
 
 
@@ -249,8 +279,10 @@ class MuonAdamW(Optimizer):
         adamw_eps: float = 1e-8,
         adamw_weight_decay: float = 0.01,
         rms_scale: RMSScaleMode = "aspect_ratio",
+        fused_adamw: bool | None = None,
     ) -> None:
         self.partition_names: dict[str, list[str]] = {}
+        self.fused_adamw = fused_adamw
         if isinstance(params, nn.Module):
             groups, names = partition_parameters(
                 params,
@@ -338,6 +370,169 @@ class MuonAdamW(Optimizer):
         for group in self.param_groups:
             group["lr"] = float(group["initial_lr"]) * s
 
+    def _step_muon_group(self, group: dict[str, Any], lr: float, wd: float) -> None:
+        momentum = float(group.get("momentum", 0.95))
+        nesterov = bool(group.get("nesterov", True))
+        ns_steps = int(group.get("ns_steps", 5))
+        ns_bf16 = group.get("ns_bf16", None)
+        rms_scale: RMSScaleMode = group.get("rms_scale", "aspect_ratio")
+
+        # Bucket active 2D parameters by (shape, device, dtype) to batch Newton-Schulz matmuls.
+        buckets: dict[tuple[tuple[int, int], torch.device, torch.dtype], list[tuple[nn.Parameter, Tensor]]] = defaultdict(list)
+        for p in group["params"]:
+            grad = p.grad
+            if grad is None:
+                continue
+            if grad.is_sparse:
+                raise RuntimeError("Muon does not support sparse gradients.")
+            if p.ndim != 2:
+                raise RuntimeError(
+                    f"Muon group contains non-2D parameter with shape {tuple(p.shape)}."
+                )
+
+            state = self.state[p]
+            if not state:
+                state["step"] = 0
+                state["momentum_buffer"] = torch.zeros_like(
+                    p, dtype=torch.float32, memory_format=torch.contiguous_format
+                )
+
+            buf: Tensor = state["momentum_buffer"]
+            grad_f32 = grad.detach().float()
+            buf.mul_(momentum).add_(grad_f32)
+            g = grad_f32.add(buf, alpha=momentum) if nesterov else buf
+            state["step"] = int(state["step"]) + 1
+            buckets[((int(p.size(0)), int(p.size(1))), p.device, p.dtype)].append((p, g))
+
+        max_batch = 8
+        for (shape, _dev, p_dtype), items in buckets.items():
+            scale = _muon_scale_factor(shape, rms_scale)
+            for start in range(0, len(items), max_batch):
+                chunk = items[start : start + max_batch]
+                params_b = [it[0] for it in chunk]
+                grads_b = [it[1] for it in chunk]
+                if len(chunk) == 1:
+                    updates = [newton_schulz_5(grads_b[0], steps=ns_steps, use_bf16=ns_bf16)]
+                else:
+                    g_stack = torch.stack(grads_b, dim=0)
+                    u_stack = _newton_schulz_5_batched(g_stack, steps=ns_steps, use_bf16=ns_bf16)
+                    updates = list(u_stack.unbind(dim=0))
+
+                if _dev.type == "cuda" and len(params_b) > 1:
+                    if wd != 0.0:
+                        torch._foreach_mul_(params_b, 1.0 - lr * wd)
+                    u_cast = [u.to(dtype=p_dtype) for u in updates]
+                    torch._foreach_add_(params_b, u_cast, alpha=-lr * scale)
+                else:
+                    for p, u in zip(params_b, updates):
+                        if wd != 0.0:
+                            p.mul_(1.0 - lr * wd)
+                        p.add_(u.to(device=p.device, dtype=p.dtype), alpha=-lr * scale)
+
+    def _step_adamw_group(self, group: dict[str, Any], lr: float, wd: float) -> None:
+        beta1, beta2 = group.get("betas", (0.9, 0.95))
+        eps = float(group.get("eps", 1e-8))
+
+        active_params: list[nn.Parameter] = []
+        active_grads: list[Tensor] = []
+        exp_avgs: list[Tensor] = []
+        exp_avg_sqs: list[Tensor] = []
+        state_steps: list[Tensor] = []
+
+        can_fuse = True if self.fused_adamw is None else bool(self.fused_adamw)
+
+        for p in group["params"]:
+            grad = p.grad
+            if grad is None:
+                continue
+            if grad.is_sparse:
+                raise RuntimeError("AdamW does not support sparse gradients.")
+
+            state = self.state[p]
+            if not state:
+                state["step"] = 0
+                state["exp_avg"] = torch.zeros_like(
+                    p, dtype=torch.float32, memory_format=torch.contiguous_format
+                )
+                state["exp_avg_sq"] = torch.zeros_like(
+                    p, dtype=torch.float32, memory_format=torch.contiguous_format
+                )
+
+            if can_fuse and (
+                p.device.type != "cuda"
+                or p.dtype != torch.float32
+                or grad.dtype != torch.float32
+                or state["exp_avg"].dtype != torch.float32
+            ):
+                can_fuse = False
+
+            active_params.append(p)
+            active_grads.append(grad.detach())
+            exp_avgs.append(state["exp_avg"])
+            exp_avg_sqs.append(state["exp_avg_sq"])
+
+        if not active_params:
+            return
+
+        if can_fuse:
+            for p in active_params:
+                state = self.state[p]
+                step_val = state["step"]
+                if isinstance(step_val, Tensor):
+                    if step_val.device != p.device or step_val.dtype != torch.float32:
+                        step_val = step_val.to(device=p.device, dtype=torch.float32)
+                        state["step"] = step_val
+                else:
+                    step_val = torch.tensor(float(step_val), dtype=torch.float32, device=p.device)
+                    state["step"] = step_val
+                state_steps.append(step_val)
+
+            opt_F.adamw(
+                active_params,
+                active_grads,
+                exp_avgs,
+                exp_avg_sqs,
+                [],
+                state_steps,
+                amsgrad=False,
+                beta1=float(beta1),
+                beta2=float(beta2),
+                lr=lr,
+                weight_decay=wd,
+                eps=eps,
+                maximize=False,
+                fused=True,
+                capturable=False,
+                differentiable=False,
+                grad_scale=None,
+                found_inf=None,
+            )
+            return
+
+        for p, grad, exp_avg, exp_avg_sq in zip(active_params, active_grads, exp_avgs, exp_avg_sqs):
+            state = self.state[p]
+            raw_step = state["step"]
+            step_num = int(raw_step.item()) + 1 if isinstance(raw_step, Tensor) else int(raw_step) + 1
+            state["step"] = step_num
+
+            grad_f32 = grad.float()
+            exp_avg.mul_(beta1).add_(grad_f32, alpha=1.0 - beta1)
+            exp_avg_sq.mul_(beta2).addcmul_(grad_f32, grad_f32, value=1.0 - beta2)
+
+            if wd != 0.0:
+                p.mul_(1.0 - lr * wd)
+
+            bias_correction1 = 1.0 - (beta1**step_num)
+            bias_correction2 = 1.0 - (beta2**step_num)
+            step_size = lr / bias_correction1
+            denom = (exp_avg_sq.sqrt() / math.sqrt(bias_correction2)).add_(eps)
+
+            if p.dtype == torch.float32:
+                p.addcdiv_(exp_avg, denom, value=-step_size)
+            else:
+                update = exp_avg.div(denom)
+                p.add_(update.to(device=p.device, dtype=p.dtype), alpha=-step_size)
+
     @torch.no_grad()
     def step(self, closure: Any | None = None) -> Tensor | None:
         loss = None
@@ -351,84 +546,8 @@ class MuonAdamW(Optimizer):
             wd = float(group.get("weight_decay", 0.0))
 
             if opt_type == "muon":
-                momentum = float(group.get("momentum", 0.95))
-                nesterov = bool(group.get("nesterov", True))
-                ns_steps = int(group.get("ns_steps", 5))
-                ns_bf16 = group.get("ns_bf16", None)
-                rms_scale: RMSScaleMode = group.get("rms_scale", "aspect_ratio")
-
-                for p in group["params"]:
-                    grad = p.grad
-                    if grad is None:
-                        continue
-                    if grad.is_sparse:
-                        raise RuntimeError("Muon does not support sparse gradients.")
-                    if p.ndim != 2:
-                        raise RuntimeError(
-                            f"Muon group contains non-2D parameter with shape {tuple(p.shape)}."
-                        )
-
-                    state = self.state[p]
-                    if not state:
-                        state["step"] = 0
-                        state["momentum_buffer"] = torch.zeros_like(
-                            p, dtype=torch.float32, memory_format=torch.contiguous_format
-                        )
-
-                    buf: Tensor = state["momentum_buffer"]
-                    grad_f32 = grad.detach().float()
-                    buf.mul_(momentum).add_(grad_f32)
-                    g = grad_f32.add(buf, alpha=momentum) if nesterov else buf
-
-                    u = newton_schulz_5(g, steps=ns_steps, use_bf16=ns_bf16)
-                    scale = _muon_scale_factor((int(p.size(0)), int(p.size(1))), rms_scale)
-
-                    if wd != 0.0:
-                        p.mul_(1.0 - lr * wd)
-                    p.add_(u.to(device=p.device, dtype=p.dtype), alpha=-lr * scale)
-                    state["step"] = int(state["step"]) + 1
+                self._step_muon_group(group, lr, wd)
             else:
-                beta1, beta2 = group.get("betas", (0.9, 0.95))
-                eps = float(group.get("eps", 1e-8))
-
-                for p in group["params"]:
-                    grad = p.grad
-                    if grad is None:
-                        continue
-                    if grad.is_sparse:
-                        raise RuntimeError("AdamW does not support sparse gradients.")
-
-                    state = self.state[p]
-                    if not state:
-                        state["step"] = 0
-                        state["exp_avg"] = torch.zeros_like(
-                            p, dtype=torch.float32, memory_format=torch.contiguous_format
-                        )
-                        state["exp_avg_sq"] = torch.zeros_like(
-                            p, dtype=torch.float32, memory_format=torch.contiguous_format
-                        )
-
-                    exp_avg: Tensor = state["exp_avg"]
-                    exp_avg_sq: Tensor = state["exp_avg_sq"]
-                    step_num = int(state["step"]) + 1
-                    state["step"] = step_num
-
-                    grad_f32 = grad.detach().float()
-                    exp_avg.mul_(beta1).add_(grad_f32, alpha=1.0 - beta1)
-                    exp_avg_sq.mul_(beta2).addcmul_(grad_f32, grad_f32, value=1.0 - beta2)
-
-                    if wd != 0.0:
-                        p.mul_(1.0 - lr * wd)
-
-                    bias_correction1 = 1.0 - (beta1**step_num)
-                    bias_correction2 = 1.0 - (beta2**step_num)
-                    step_size = lr / bias_correction1
-                    denom = (exp_avg_sq.sqrt() / math.sqrt(bias_correction2)).add_(eps)
-
-                    if p.dtype == torch.float32:
-                        p.addcdiv_(exp_avg, denom, value=-step_size)
-                    else:
-                        update = exp_avg.div(denom)
-                        p.add_(update.to(device=p.device, dtype=p.dtype), alpha=-step_size)
+                self._step_adamw_group(group, lr, wd)
 
         return loss

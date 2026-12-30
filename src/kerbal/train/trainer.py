@@ -22,6 +22,12 @@ from kerbal.data.dataloader import ShardDataLoader
 from kerbal.train.budget_guard import BudgetConfig, BudgetGuard, sync_to_drive
 from kerbal.train.muon import MuonAdamW
 from kerbal.train.scheduler import WSDScheduleConfig, WSDScheduler
+from kerbal.train.xla_utils import (
+    is_xla_device,
+    resolve_device,
+    state_dict_to_cpu,
+    xla_sync,
+)
 
 
 def _quantize_ternary_absmean_local(w: Tensor, eps: float = 1e-5) -> Tensor:
@@ -190,6 +196,8 @@ class PretrainConfig:
     grad_clip_norm: float = 1.0
     mixed_precision: str = "bf16"
     device: str = "auto"
+    compile_model: bool = False
+    grad_checkpointing: bool = False
     log_interval: int = 10
     eval_interval: int = 100
     eval_max_batches: int = 16
@@ -229,16 +237,6 @@ class PretrainConfig:
                     values[dst] = val
         values.update(overrides)
         return cls(**values)
-
-
-def resolve_device(device_spec: str) -> torch.device:
-    if device_spec != "auto":
-        return torch.device(device_spec)
-    if torch.cuda.is_available():
-        return torch.device("cuda")
-    if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
-        return torch.device("mps")
-    return torch.device("cpu")
 
 
 def set_global_seed(seed: int) -> None:
@@ -282,7 +280,7 @@ def _atomic_torch_save(payload: dict[str, Any], target_path: Path) -> Path:
 def _extract_loss_and_aux(
     output: Any,
     labels: Tensor,
-) -> tuple[Tensor, Tensor | None, float | None]:
+) -> tuple[Tensor, Tensor | None, Tensor | float | None]:
     if isinstance(output, dict):
         logits = output.get("logits")
         if logits is not None:
@@ -299,11 +297,12 @@ def _extract_loss_and_aux(
                 raise ValueError("Model output dict must contain 'loss' or 'logits'.")
         aux_l1 = output.get("aux_l1_loss")
         sparsity_val = output.get("sparsity")
-        sparsity = (
-            float(sparsity_val.detach().item())
-            if isinstance(sparsity_val, Tensor)
-            else (None if sparsity_val is None else float(sparsity_val))
-        )
+        if isinstance(sparsity_val, Tensor):
+            sparsity: Tensor | float | None = sparsity_val.detach()
+        elif sparsity_val is None:
+            sparsity = None
+        else:
+            sparsity = float(sparsity_val)
         return loss, aux_l1 if isinstance(aux_l1, Tensor) else None, sparsity
     if isinstance(output, Tensor):
         loss = F.cross_entropy(
@@ -316,7 +315,7 @@ def _extract_loss_and_aux(
 
 
 def _autocast_ctx(device: torch.device, mixed_precision: str) -> Any:
-    if mixed_precision == "bf16" and device.type in ("cuda", "cpu"):
+    if mixed_precision == "bf16" and device.type in ("cuda", "cpu", "xla"):
         return torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16)
     return contextlib.nullcontext()
 
@@ -339,9 +338,19 @@ class KerbalTrainer:
     ) -> None:
         self.config = config
         self.device = resolve_device(config.device)
+        self._is_xla = is_xla_device(self.device)
+        if self.device.type == "cuda":
+            torch.set_float32_matmul_precision("high")
         set_global_seed(config.seed)
 
         self.model = model.to(self.device)
+        set_gc = getattr(self.model, "set_gradient_checkpointing", None)
+        if callable(set_gc):
+            set_gc(bool(config.grad_checkpointing))
+        if config.compile_model and self.device.type == "cuda":
+            self._forward_model: nn.Module = torch.compile(self.model)  # type: ignore[assignment]
+        else:
+            self._forward_model = self.model
         self.train_loader = train_loader
         self.val_loader = val_loader
         self.model_config_dict = model_config_dict or {}
@@ -403,9 +412,9 @@ class KerbalTrainer:
     def _call_model(self, input_ids: Tensor, labels: Tensor) -> Any:
         del labels
         try:
-            return self.model(input_ids, return_aux=True)
+            return self._forward_model(input_ids, return_aux=True)
         except TypeError:
-            return self.model(input_ids)
+            return self._forward_model(input_ids)
 
     @torch.no_grad()
     def evaluate(self, val_loader: Any | None = None, max_batches: int | None = None) -> dict[str, float]:
@@ -455,13 +464,20 @@ class KerbalTrainer:
         ckpt_dir.mkdir(parents=True, exist_ok=True)
         path = ckpt_dir / f"{tag}.pt"
 
+        model_state = self.model.state_dict()
+        opt_state = self.optimizer.state_dict()
+        if self._is_xla:
+            xla_sync()
+            model_state = state_dict_to_cpu(model_state)
+            opt_state = state_dict_to_cpu(opt_state)
+
         payload: dict[str, Any] = {
             "step": self.step,
             "tokens_seen": self.tokens_seen,
             "best_val_loss": self.best_val_loss,
             "stop_reason": reason,
-            "model": self.model.state_dict(),
-            "optimizer": self.optimizer.state_dict(),
+            "model": model_state,
+            "optimizer": opt_state,
             "scheduler": self.scheduler.state_dict(),
             "dataloader": self.train_loader.state_dict() if hasattr(self.train_loader, "state_dict") else None,
             "model_config": self.model_config_dict,
@@ -516,9 +532,11 @@ class KerbalTrainer:
 
                     self.optimizer.zero_grad(set_to_none=True)
                     step_start = time.monotonic()
-                    accum_loss = 0.0
+                    accum_loss_t: Tensor | None = None
                     accum_tokens = 0
-                    sparsities: list[float] = []
+                    sparsity_sum_t: Tensor | None = None
+                    sparsity_floats: list[float] = []
+                    sparsity_tensor_count = 0
 
                     for _micro in range(self.config.grad_accum_steps):
                         input_ids, labels = next(self.train_loader)
@@ -533,24 +551,49 @@ class KerbalTrainer:
                             scaled_loss = total_loss / float(self.config.grad_accum_steps)
                         scaled_loss.backward()
 
-                        accum_loss += float(ce_loss.detach().item()) / float(self.config.grad_accum_steps)
+                        ce_det = ce_loss.detach()
+                        accum_loss_t = ce_det if accum_loss_t is None else accum_loss_t + ce_det
                         accum_tokens += int(labels.numel())
-                        if sp is not None:
-                            sparsities.append(sp)
+                        if isinstance(sp, Tensor):
+                            sparsity_sum_t = sp if sparsity_sum_t is None else sparsity_sum_t + sp
+                            sparsity_tensor_count += 1
+                        elif sp is not None:
+                            sparsity_floats.append(float(sp))
 
                     if self.config.grad_clip_norm > 0.0:
                         torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.config.grad_clip_norm)
 
                     self.optimizer.step()
+                    if self._is_xla:
+                        xla_sync()
                     self.step += 1
                     self.tokens_seen += accum_tokens
-                    self.last_train_loss = accum_loss
-                    self.last_sparsity = float(np.mean(sparsities)) if sparsities else None
 
-                    step_dt = max(1e-9, time.monotonic() - step_start)
-                    tok_per_sec = float(accum_tokens) / step_dt
+                    should_log = (
+                        self.step == 1
+                        or (self.config.log_interval > 0 and self.step % self.config.log_interval == 0)
+                    )
+                    if should_log:
+                        accum_loss = (
+                            float(accum_loss_t.item()) / float(self.config.grad_accum_steps)
+                            if accum_loss_t is not None
+                            else 0.0
+                        )
+                        if sparsity_sum_t is not None and sparsity_tensor_count > 0:
+                            last_sp: float | None = float(sparsity_sum_t.item()) / float(
+                                sparsity_tensor_count
+                            )
+                        elif sparsity_floats:
+                            last_sp = float(np.mean(sparsity_floats))
+                        else:
+                            last_sp = None
+                        self.last_train_loss = accum_loss
+                        self.last_sparsity = last_sp
+                        self._pending_loss_t = None
+                        self._pending_sparsity_t = None
 
-                    if self.step == 1 or self.step % self.config.log_interval == 0:
+                        step_dt = max(1e-9, time.monotonic() - step_start)
+                        tok_per_sec = float(accum_tokens) / step_dt
                         vitals = self.vitals.snapshot(
                             step=self.step,
                             tokens_per_sec=tok_per_sec,
@@ -568,6 +611,11 @@ class KerbalTrainer:
                             **vitals,
                         }
                         self._log_metrics(rec)
+                    else:
+                        self._pending_loss_t = accum_loss_t
+                        self._pending_sparsity_t = sparsity_sum_t
+                        self._pending_sparsity_count = sparsity_tensor_count
+                        self._pending_sparsity_floats = sparsity_floats
 
                     if self.val_loader is not None and self.step % self.config.eval_interval == 0:
                         val_metrics = self.evaluate()
@@ -581,6 +629,17 @@ class KerbalTrainer:
                     if self.config.save_interval > 0 and self.step % self.config.save_interval == 0:
                         self.save_checkpoint(f"step_{self.step:06d}", reason="periodic")
             finally:
+                pending_loss = getattr(self, "_pending_loss_t", None)
+                if pending_loss is not None:
+                    self.last_train_loss = float(pending_loss.item()) / float(
+                        self.config.grad_accum_steps
+                    )
+                    self._pending_loss_t = None
+                pending_sp = getattr(self, "_pending_sparsity_t", None)
+                pending_cnt = int(getattr(self, "_pending_sparsity_count", 0))
+                if pending_sp is not None and pending_cnt > 0:
+                    self.last_sparsity = float(pending_sp.item()) / float(pending_cnt)
+                    self._pending_sparsity_t = None
                 self.vitals.close()
 
         elapsed = max(1e-9, time.monotonic() - train_start)
@@ -620,7 +679,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--colab-unassign-on-exit", action="store_true")
     parser.add_argument("--drive-sync-dir", type=str, default=None)
     parser.add_argument("--resume", type=str, default=None, help="Checkpoint path to resume from.")
-    parser.add_argument("--device", type=str, default="auto")
+    parser.add_argument("--device", type=str, default="auto", help="Device: auto, cuda, xla, cpu.")
+    parser.add_argument("--compile", action="store_true", help="Enable torch.compile on CUDA.")
+    parser.add_argument(
+        "--grad-checkpointing",
+        action="store_true",
+        help="Enable per-block activation checkpointing to reduce VRAM/HBM usage.",
+    )
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--seq-len", type=int, default=2048)
     parser.add_argument("--seed", type=int, default=42)
@@ -663,6 +728,10 @@ def main(argv: list[str] | None = None) -> int:
     pre_cfg.colab_unassign_on_exit = args.colab_unassign_on_exit
     pre_cfg.drive_sync_dir = args.drive_sync_dir
     pre_cfg.device = args.device
+    if args.compile:
+        pre_cfg.compile_model = True
+    if args.grad_checkpointing:
+        pre_cfg.grad_checkpointing = True
     pre_cfg.batch_size = args.batch_size
     pre_cfg.seq_len = args.seq_len
     pre_cfg.seed = args.seed
