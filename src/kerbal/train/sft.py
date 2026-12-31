@@ -5,8 +5,9 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import random
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -14,7 +15,7 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
-from torch.utils.data import DataLoader, Dataset
+from torch.utils.data import DataLoader, Dataset, IterableDataset
 
 from kerbal.data.prepare_shards import load_tokenizer
 from kerbal.train.budget_guard import BudgetConfig, BudgetGuard, sync_to_drive
@@ -78,23 +79,31 @@ def normalize_messages(record: Mapping[str, Any]) -> list[dict[str, str]]:
     raise ValueError(f"Unsupported SFT record schema keys: {sorted(record.keys())}")
 
 
-def format_chat_and_mask(
+def _resolve_eos_id(tokenizer: Any) -> int:
+    """Dynamically resolve the EOS token ID from a tokenizer (never hardcode eos_id=1)."""
+    for attr in ("eos_id", "eos_token_id"):
+        val = getattr(tokenizer, attr, None)
+        if val is not None:
+            return int(val)
+    token_to_id = getattr(tokenizer, "token_to_id", None)
+    if callable(token_to_id):
+        for candidate in ("<|eos|>", "<|endoftext|>", "</s>"):
+            val = token_to_id(candidate)
+            if val is not None:
+                return int(val)
+    raise ValueError(
+        "Could not resolve EOS token ID from tokenizer; expected 'eos_id', "
+        "'eos_token_id', or token_to_id('<|eos|>')."
+    )
+
+
+def _encode_chat_tokens_and_mask(
     messages: Sequence[Mapping[str, str]],
     tokenizer: Any,
     *,
-    max_seq_len: int = 2048,
     append_end_token: bool = True,
-) -> tuple[list[int], list[int]]:
-    """Format chat turns and mask loss strictly to ``<|assistant|>`` reply tokens.
-
-    System turns, user turns, and ``<|assistant|>\\n`` headers are masked to
-    ``-100`` BEFORE applying the causal LM shift ``input_ids = tokens[:-1]``,
-    ``labels = tokens[1:]``. Thus the final token of ``<|assistant|>\\n``
-    predicts the first assistant reply token.
-    """
-    if max_seq_len <= 0:
-        raise ValueError(f"max_seq_len must be positive, got {max_seq_len}")
-
+) -> tuple[list[int], list[bool]]:
+    """Encode chat messages into unshifted token IDs and an assistant-only boolean mask."""
     tokens: list[int] = []
     is_assistant: list[bool] = []
 
@@ -131,6 +140,30 @@ def format_chat_and_mask(
                 tokens.extend(end_ids)
                 is_assistant.extend([False] * len(end_ids))
 
+    return tokens, is_assistant
+
+
+def format_chat_and_mask(
+    messages: Sequence[Mapping[str, str]],
+    tokenizer: Any,
+    *,
+    max_seq_len: int = 2048,
+    append_end_token: bool = True,
+) -> tuple[list[int], list[int]]:
+    """Format chat turns and mask loss strictly to ``<|assistant|>`` reply tokens.
+
+    System turns, user turns, and ``<|assistant|>\\n`` headers are masked to
+    ``-100`` BEFORE applying the causal LM shift ``input_ids = tokens[:-1]``,
+    ``labels = tokens[1:]``. Thus the final token of ``<|assistant|>\\n``
+    predicts the first assistant reply token.
+    """
+    if max_seq_len <= 0:
+        raise ValueError(f"max_seq_len must be positive, got {max_seq_len}")
+
+    tokens, is_assistant = _encode_chat_tokens_and_mask(
+        messages, tokenizer, append_end_token=append_end_token
+    )
+
     limit = max_seq_len + 1
     if len(tokens) > limit:
         tokens = tokens[:limit]
@@ -147,17 +180,17 @@ def format_chat_and_mask(
     return input_ids, labels
 
 
-def load_sft_records(
+def iter_sft_records(
     source: str | Path,
     *,
     max_samples: int | None = None,
     split: str = "train",
     hf_name: str | None = None,
-) -> list[list[dict[str, str]]]:
-    """Load chat records from local ``.jsonl``, shortcut name, or Hugging Face dataset ID."""
+) -> Iterator[list[dict[str, str]]]:
+    """Lazily stream chat records from local ``.jsonl``, shortcut name, or HF dataset ID."""
     src_str = str(source)
     p = Path(src_str)
-    records: list[list[dict[str, str]]] = []
+    yielded = 0
 
     if p.is_file():
         with p.open("r", encoding="utf-8") as fh:
@@ -166,10 +199,11 @@ def load_sft_records(
                 if not line:
                     continue
                 obj = json.loads(line)
-                records.append(normalize_messages(obj))
-                if max_samples is not None and len(records) >= max_samples:
-                    break
-        return records
+                yield normalize_messages(obj)
+                yielded += 1
+                if max_samples is not None and yielded >= max_samples:
+                    return
+        return
 
     dataset_map: dict[str, tuple[str, str | None]] = {
         "smol-smoltalk": ("HuggingFaceTB/smol-smoltalk", None),
@@ -198,10 +232,23 @@ def load_sft_records(
 
     ds = load_dataset(hf_path, name=resolved_name, split=split, streaming=True)
     for row in ds:
-        records.append(normalize_messages(row))
-        if max_samples is not None and len(records) >= max_samples:
-            break
-    return records
+        yield normalize_messages(row)
+        yielded += 1
+        if max_samples is not None and yielded >= max_samples:
+            return
+
+
+def load_sft_records(
+    source: str | Path,
+    *,
+    max_samples: int | None = None,
+    split: str = "train",
+    hf_name: str | None = None,
+) -> list[list[dict[str, str]]]:
+    """Load chat records from local ``.jsonl``, shortcut name, or Hugging Face dataset ID."""
+    return list(
+        iter_sft_records(source, max_samples=max_samples, split=split, hf_name=hf_name)
+    )
 
 
 class SFTDataset(Dataset[tuple[list[int], list[int]]]):
@@ -224,6 +271,113 @@ class SFTDataset(Dataset[tuple[list[int], list[int]]]):
 
     def __getitem__(self, idx: int) -> tuple[list[int], list[int]]:
         return self.samples[idx]
+
+
+class PackedSFTDataset(IterableDataset[tuple[list[int], list[int]]]):
+    """Streaming constant-length packed SFT dataset with assistant-only loss masking.
+
+    Packs multiple chat conversations (separated by the tokenizer's dynamic EOS ID)
+    into exact ``max_seq_len`` blocks, eliminating pad waste and enabling static-shape
+    ``torch.compile`` on CUDA and XLA on TPU. Accepts either an iterable of
+    conversations or a zero-argument factory returning a fresh streaming iterator.
+    """
+
+    def __init__(
+        self,
+        conversations: (
+            Iterable[Sequence[Mapping[str, str]]]
+            | Callable[[], Iterable[Sequence[Mapping[str, str]]]]
+        ),
+        tokenizer: Any,
+        *,
+        max_seq_len: int = 2048,
+        eos_id: int | None = None,
+        pad_id: int | None = None,
+        append_end_token: bool = True,
+        drop_remainder: bool = True,
+        drop_all_masked: bool = True,
+        shuffle_buffer_size: int = 0,
+        seed: int = 42,
+    ) -> None:
+        super().__init__()
+        if max_seq_len <= 0:
+            raise ValueError(f"max_seq_len must be positive, got {max_seq_len}")
+        self._conversations = conversations
+        self.tokenizer = tokenizer
+        self.max_seq_len = int(max_seq_len)
+        self.eos_id = int(eos_id) if eos_id is not None else _resolve_eos_id(tokenizer)
+        self.pad_id = int(pad_id) if pad_id is not None else int(getattr(tokenizer, "pad_id", 0))
+        self.append_end_token = bool(append_end_token)
+        self.drop_remainder = bool(drop_remainder)
+        self.drop_all_masked = bool(drop_all_masked)
+        self.shuffle_buffer_size = max(0, int(shuffle_buffer_size))
+        self.seed = int(seed)
+        self._epoch = 0
+
+    def _open_stream(self) -> Iterator[Sequence[Mapping[str, str]]]:
+        src = self._conversations() if callable(self._conversations) else self._conversations
+        if self.shuffle_buffer_size <= 1:
+            yield from src
+            return
+        rng = random.Random(self.seed + self._epoch)
+        buf: list[Sequence[Mapping[str, str]]] = []
+        for conv in src:
+            buf.append(conv)
+            if len(buf) >= self.shuffle_buffer_size:
+                idx = rng.randrange(len(buf))
+                buf[idx], buf[-1] = buf[-1], buf[idx]
+                yield buf.pop()
+        rng.shuffle(buf)
+        yield from buf
+
+    def __iter__(self) -> Iterator[tuple[list[int], list[int]]]:
+        self._epoch += 1
+        buf_tokens: list[int] = []
+        buf_mask: list[bool] = []
+        window = self.max_seq_len + 1
+        yielded = 0
+
+        for conv in self._open_stream():
+            tokens, is_assistant = _encode_chat_tokens_and_mask(
+                conv, self.tokenizer, append_end_token=self.append_end_token
+            )
+            if not tokens:
+                continue
+            buf_tokens.extend(tokens)
+            buf_mask.extend(is_assistant)
+            # Separate packed conversations with the tokenizer's dynamic EOS ID
+            # and mask it (False) so no loss leaks across conversation boundaries.
+            buf_tokens.append(self.eos_id)
+            buf_mask.append(False)
+
+            while len(buf_tokens) >= window:
+                block_tokens = buf_tokens[:window]
+                block_mask = buf_mask[:window]
+                del buf_tokens[: self.max_seq_len]
+                del buf_mask[: self.max_seq_len]
+
+                input_ids = block_tokens[:-1]
+                labels = [
+                    tok if m else IGNORE_INDEX
+                    for tok, m in zip(block_tokens[1:], block_mask[1:])
+                ]
+                if self.drop_all_masked and all(lbl == IGNORE_INDEX for lbl in labels):
+                    continue
+                yielded += 1
+                yield input_ids, labels
+
+        if len(buf_tokens) >= 2 and (not self.drop_remainder or yielded == 0):
+            input_ids = buf_tokens[:-1][: self.max_seq_len]
+            labels = [
+                tok if m else IGNORE_INDEX
+                for tok, m in zip(buf_tokens[1:], buf_mask[1:])
+            ][: self.max_seq_len]
+            pad_len = self.max_seq_len - len(input_ids)
+            if pad_len > 0:
+                input_ids = input_ids + [self.pad_id] * pad_len
+                labels = labels + [IGNORE_INDEX] * pad_len
+            if not self.drop_all_masked or any(lbl != IGNORE_INDEX for lbl in labels):
+                yield input_ids, labels
 
 
 def collate_sft_batch(
@@ -271,6 +425,9 @@ class SFTConfig:
     adamw_weight_decay: float = 0.01
     batch_size: int = 4
     max_seq_len: int = 2048
+    pack_sequences: bool = True
+    eval_interval: int = 0
+    val_max_batches: int | None = None
     grad_accum_steps: int = 1
     grad_clip_norm: float = 1.0
     mixed_precision: str = "bf16"
@@ -292,9 +449,10 @@ class SFTTrainer:
     def __init__(
         self,
         model: nn.Module,
-        dataset: SFTDataset,
+        dataset: Dataset[Any] | IterableDataset[Any],
         config: SFTConfig,
         *,
+        val_dataset: Dataset[Any] | IterableDataset[Any] | None = None,
         pad_id: int = 0,
         optimizer: MuonAdamW | None = None,
         scheduler: WSDScheduler | None = None,
@@ -316,6 +474,7 @@ class SFTTrainer:
         else:
             self._forward_model = self.model
         self.dataset = dataset
+        self.val_dataset = val_dataset
         self.pad_id = int(pad_id)
         self.output_dir = Path(config.output_dir)
         self.output_dir.mkdir(parents=True, exist_ok=True)
@@ -341,6 +500,8 @@ class SFTTrainer:
         )
         self.step = 0
         self.loss_history: list[float] = []
+        self.val_history: list[dict[str, float]] = []
+        self.best_val_loss: float = math.inf
 
         b_cfg = budget_config or BudgetConfig(
             max_steps=config.max_steps if config.max_steps is not None else config.total_steps,
@@ -404,14 +565,28 @@ class SFTTrainer:
             sync_to_drive(latest, self.config.drive_sync_dir)
         return saved
 
-    def train(self) -> dict[str, Any]:
-        """Run assistant-masked SFT under ``BudgetGuard``."""
-        eff_batch_size = min(self.config.batch_size, max(1, len(self.dataset)))
-        loader = DataLoader(
-            self.dataset,
+    def _build_loader(
+        self,
+        dataset: Dataset[Any] | IterableDataset[Any],
+        *,
+        shuffle: bool,
+        drop_last_xla: bool,
+    ) -> DataLoader[Any]:
+        is_iterable = isinstance(dataset, IterableDataset)
+        if is_iterable:
+            eff_batch_size = max(1, int(self.config.batch_size))
+            use_shuffle = False
+            use_drop_last = bool(drop_last_xla and self._is_xla)
+        else:
+            ds_len = len(dataset)  # type: ignore[arg-type]
+            eff_batch_size = min(int(self.config.batch_size), max(1, ds_len))
+            use_shuffle = bool(shuffle)
+            use_drop_last = bool(drop_last_xla and self._is_xla and ds_len >= eff_batch_size)
+        return DataLoader(
+            dataset,
             batch_size=eff_batch_size,
-            shuffle=True,
-            drop_last=self._is_xla and len(self.dataset) >= eff_batch_size,
+            shuffle=use_shuffle,
+            drop_last=use_drop_last,
             collate_fn=lambda b: collate_sft_batch(
                 b,
                 pad_id=self.pad_id,
@@ -419,11 +594,69 @@ class SFTTrainer:
                 pad_to_max_len=self._is_xla,
             ),
         )
+
+    @torch.no_grad()
+    def evaluate(self) -> dict[str, float]:
+        """Evaluate on ``val_dataset``, log ``val_loss`` / ``val_ppl``, and save best checkpoint."""
+        if self.val_dataset is None:
+            return {}
+        val_loader = self._build_loader(self.val_dataset, shuffle=False, drop_last_xla=False)
+        was_training = self.model.training
+        self.model.eval()
+        total_loss = 0.0
+        total_tokens = 0
+        try:
+            for batch_idx, (input_ids, labels) in enumerate(val_loader):
+                if (
+                    self.config.val_max_batches is not None
+                    and batch_idx >= self.config.val_max_batches
+                ):
+                    break
+                input_ids = input_ids.to(self.device)
+                labels = labels.to(self.device)
+                active = int((labels != IGNORE_INDEX).sum().item())
+                if active <= 0:
+                    continue
+                with _autocast_ctx(self.device, self.config.mixed_precision):
+                    loss = self._masked_loss(input_ids, labels)
+                total_loss += float(loss.item()) * active
+                total_tokens += active
+        finally:
+            if was_training:
+                self.model.train()
+
+        if total_tokens <= 0:
+            val_loss = math.nan
+            val_ppl = math.nan
+        else:
+            val_loss = total_loss / float(total_tokens)
+            val_ppl = math.exp(min(val_loss, 50.0))
+
+        record = {
+            "step": float(self.step),
+            "val_loss": val_loss,
+            "val_ppl": val_ppl,
+        }
+        self.val_history.append(record)
+        metrics_path = self.output_dir / "sft_metrics.jsonl"
+        with metrics_path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(record, sort_keys=True) + "\n")
+
+        if math.isfinite(val_loss) and val_loss < self.best_val_loss:
+            self.best_val_loss = val_loss
+            self.save_checkpoint("best", reason=f"best_val_loss={val_loss:.4f}")
+
+        return {"val_loss": val_loss, "val_ppl": val_ppl}
+
+    def train(self) -> dict[str, Any]:
+        """Run assistant-masked SFT under ``BudgetGuard``."""
+        loader = self._build_loader(self.dataset, shuffle=True, drop_last_xla=True)
         data_iter = iter(loader)
 
         self.model.train()
         start = time.monotonic()
         stop_reason = "completed"
+        last_eval_step = -1
         with self.budget_guard:
             while True:
                 chk = self.budget_guard.check(self.step)
@@ -465,15 +698,31 @@ class SFTTrainer:
                 )
                 self.loss_history.append(step_loss)
 
+                if (
+                    self.val_dataset is not None
+                    and self.config.eval_interval > 0
+                    and self.step % self.config.eval_interval == 0
+                ):
+                    self.evaluate()
+                    last_eval_step = self.step
+
+        if self.val_dataset is not None and last_eval_step != self.step:
+            self.evaluate()
+
         elapsed = max(1e-9, time.monotonic() - start)
         final_loss = self.loss_history[-1] if self.loss_history else math.nan
-        return {
+        summary: dict[str, Any] = {
             "stop_reason": stop_reason,
             "steps_completed": self.step,
             "final_loss": final_loss,
             "elapsed_seconds": elapsed,
             "estimated_cu": self.budget_guard.estimated_cu(elapsed),
         }
+        if self.val_history:
+            summary["val_loss"] = self.val_history[-1]["val_loss"]
+            summary["val_ppl"] = self.val_history[-1]["val_ppl"]
+            summary["best_val_loss"] = self.best_val_loss
+        return summary
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -517,6 +766,30 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--cu-per-hour", type=float, default=1.96)
     parser.add_argument("--batch-size", type=int, default=4)
     parser.add_argument("--max-seq-len", type=int, default=2048)
+    parser.add_argument(
+        "--pack-sequences",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Pack conversations into constant-length max-seq-len blocks (default: enabled).",
+    )
+    parser.add_argument(
+        "--val-split",
+        type=str,
+        default=None,
+        help="Optional validation split: float ratio in (0, 1) or HF split name (e.g. 'test').",
+    )
+    parser.add_argument(
+        "--val-samples",
+        type=int,
+        default=None,
+        help="Optional maximum number of validation conversations.",
+    )
+    parser.add_argument(
+        "--eval-interval",
+        type=int,
+        default=0,
+        help="Run validation every N steps when a validation split is configured (0 = end only).",
+    )
     parser.add_argument("--colab-unassign-on-exit", action="store_true")
     parser.add_argument("--drive-sync-dir", type=str, default=None)
     parser.add_argument("--device", type=str, default="auto", help="Device: auto, cuda, xla, cpu.")
@@ -549,18 +822,97 @@ def main(argv: list[str] | None = None) -> int:
 
     tokenizer = load_tokenizer(args.tokenizer, vocab_size=int(getattr(model_cfg, "vocab_size", 32000)))
     source = args.dataset if args.dataset is not None else args.hf_dataset
-    records = load_sft_records(
-        source,
-        max_samples=args.max_samples,
-        split=args.split,
-        hf_name=args.hf_config,
-    )
-    dataset = SFTDataset(records, tokenizer, max_seq_len=args.max_seq_len)
+
+    val_ratio: float | None = None
+    val_split_name: str | None = None
+    if args.val_split is not None:
+        try:
+            parsed_ratio = float(args.val_split)
+            if 0.0 < parsed_ratio < 1.0:
+                val_ratio = parsed_ratio
+            else:
+                raise ValueError("--val-split float ratio must be strictly between 0 and 1.")
+        except ValueError:
+            val_split_name = str(args.val_split)
+
+    val_dataset: Dataset[Any] | IterableDataset[Any] | None = None
+    dataset: Dataset[Any] | IterableDataset[Any]
+    if val_ratio is not None:
+        all_records = load_sft_records(
+            source,
+            max_samples=args.max_samples,
+            split=args.split,
+            hf_name=args.hf_config,
+        )
+        rng = random.Random(args.seed)
+        indices = list(range(len(all_records)))
+        rng.shuffle(indices)
+        n_val = max(1, round(len(all_records) * val_ratio))
+        if args.val_samples is not None:
+            n_val = min(n_val, int(args.val_samples))
+        val_records = [all_records[i] for i in indices[:n_val]]
+        train_records = [all_records[i] for i in indices[n_val:]] or val_records
+        if args.pack_sequences:
+            dataset = PackedSFTDataset(
+                train_records, tokenizer, max_seq_len=args.max_seq_len, seed=args.seed
+            )
+            val_dataset = PackedSFTDataset(
+                val_records, tokenizer, max_seq_len=args.max_seq_len, seed=args.seed
+            )
+        else:
+            dataset = SFTDataset(train_records, tokenizer, max_seq_len=args.max_seq_len)
+            val_dataset = SFTDataset(val_records, tokenizer, max_seq_len=args.max_seq_len)
+    else:
+        if args.pack_sequences:
+            dataset = PackedSFTDataset(
+                lambda: iter_sft_records(
+                    source,
+                    max_samples=args.max_samples,
+                    split=args.split,
+                    hf_name=args.hf_config,
+                ),
+                tokenizer,
+                max_seq_len=args.max_seq_len,
+                seed=args.seed,
+            )
+        else:
+            records = load_sft_records(
+                source,
+                max_samples=args.max_samples,
+                split=args.split,
+                hf_name=args.hf_config,
+            )
+            dataset = SFTDataset(records, tokenizer, max_seq_len=args.max_seq_len)
+
+        if val_split_name is not None:
+            if args.pack_sequences:
+                val_dataset = PackedSFTDataset(
+                    lambda: iter_sft_records(
+                        source,
+                        max_samples=args.val_samples,
+                        split=val_split_name,
+                        hf_name=args.hf_config,
+                    ),
+                    tokenizer,
+                    max_seq_len=args.max_seq_len,
+                    seed=args.seed,
+                )
+            else:
+                val_records = load_sft_records(
+                    source,
+                    max_samples=args.val_samples,
+                    split=val_split_name,
+                    hf_name=args.hf_config,
+                )
+                val_dataset = SFTDataset(val_records, tokenizer, max_seq_len=args.max_seq_len)
+
     sft_cfg = SFTConfig(
         output_dir=args.output_dir,
         total_steps=args.total_steps,
         batch_size=args.batch_size,
         max_seq_len=args.max_seq_len,
+        pack_sequences=args.pack_sequences,
+        eval_interval=args.eval_interval,
         max_steps=args.max_steps,
         max_minutes=args.max_minutes,
         max_cu=args.max_cu,
@@ -572,7 +924,13 @@ def main(argv: list[str] | None = None) -> int:
         grad_checkpointing=args.grad_checkpointing,
         seed=args.seed,
     )
-    trainer = SFTTrainer(model, dataset, sft_cfg, pad_id=int(getattr(tokenizer, "pad_id", 0)))
+    trainer = SFTTrainer(
+        model,
+        dataset,
+        sft_cfg,
+        val_dataset=val_dataset,
+        pad_id=int(getattr(tokenizer, "pad_id", 0)),
+    )
     summary = trainer.train()
     print(json.dumps(summary, indent=2, sort_keys=True))
     return 0
