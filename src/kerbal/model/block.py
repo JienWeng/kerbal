@@ -41,9 +41,15 @@ class KerbalBlock(nn.Module):
         self,
         x: Tensor,
         cache: HybridCache | None = None,
+        doc_ids: Tensor | None = None,
     ) -> tuple[Tensor, Tensor, Tensor]:
         """Return ``(hidden_states, aux_l1_loss, activation_sparsity)``."""
-        x = x + self.mixer(self.attn_norm(x), cache=cache, layer_idx=self.layer_idx)
+        x = x + self.mixer(
+            self.attn_norm(x),
+            cache=cache,
+            layer_idx=self.layer_idx,
+            doc_ids=doc_ids,
+        )
         ffn_out, aux_l1, sparsity = self.ffn(self.ffn_norm(x))
         x = x + ffn_out
         return x, aux_l1, sparsity
