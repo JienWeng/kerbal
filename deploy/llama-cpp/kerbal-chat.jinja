@@ -1,0 +1,6 @@
+{%- for message in messages -%}
+{{ '<|' + message['role'] + '|>\n' }}{%- if message['content'] -%}{{ message['content'] }}{%- endif -%}{{ '<|eos|>\n' }}
+{%- endfor -%}
+{%- if add_generation_prompt -%}
+{{ '<|assistant|>\n' }}
+{%- endif -%}

@@ -1,0 +1,164 @@
+name: Release kerbal-llama
+
+on:
+  push:
+    tags:
+      - "llama-v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  LLAMA_CPP_COMMIT: 43f93ee8f1614e5d9b8af3ffa3be8af5c21d8100
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: macos-arm64-metal
+            os: macos-14
+            cmake_args: "-DGGML_METAL=ON -DBUILD_SHARED_LIBS=OFF"
+            archive_ext: tar.gz
+            use_cuda: false
+          - target: linux-x86_64-cpu
+            os: ubuntu-latest
+            cmake_args: "-DBUILD_SHARED_LIBS=OFF"
+            archive_ext: tar.gz
+            use_cuda: false
+          - target: linux-x86_64-cuda
+            os: ubuntu-latest
+            cmake_args: "-DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=75;80;86;89;90 -DBUILD_SHARED_LIBS=OFF"
+            archive_ext: tar.gz
+            use_cuda: true
+          - target: windows-x86_64-cpu
+            os: windows-latest
+            cmake_args: "-DBUILD_SHARED_LIBS=OFF"
+            archive_ext: zip
+            use_cuda: false
+
+    steps:
+      - name: Checkout Kerbal
+        uses: actions/checkout@v4
+        with:
+          path: kerbal
+
+      - name: Checkout upstream llama.cpp (pinned 43f93ee)
+        uses: actions/checkout@v4
+        with:
+          repository: ggml-org/llama.cpp
+          ref: ${{ env.LLAMA_CPP_COMMIT }}
+          path: llama.cpp
+
+      - name: Verify pinned commit and apply Kerbal arch patch
+        shell: bash
+        run: |
+          PINNED="$(tr -d '[:space:]' < kerbal/deploy/llama-cpp/UPSTREAM_COMMIT)"
+          ACTUAL="$(git -C llama.cpp rev-parse HEAD)"
+          if [[ "${ACTUAL}" != "${PINNED}"* ]]; then
+            echo "Commit mismatch: expected prefix ${PINNED}, got ${ACTUAL}" >&2
+            exit 1
+          fi
+          git -C llama.cpp apply --check "${PWD}/kerbal/deploy/llama-cpp/kerbal-arch.patch"
+          git -C llama.cpp apply "${PWD}/kerbal/deploy/llama-cpp/kerbal-arch.patch"
+
+      - name: Install CUDA Toolkit
+        if: matrix.use_cuda
+        uses: Jimver/cuda-toolkit@v0.2.21
+        with:
+          cuda: "12.6.3"
+          sub-packages: '["cuda-nvcc", "cuda-cudart-dev", "libcublas-dev"]'
+
+      - name: Configure and build (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          cmake -S llama.cpp -B build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DLLAMA_BUILD_TESTS=OFF \
+            -DLLAMA_BUILD_EXAMPLES=OFF \
+            ${{ matrix.cmake_args }}
+          cmake --build build --target llama-cli llama-server llama-bench -j
+
+      - name: Configure and build (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          cmake -S llama.cpp -B build `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DLLAMA_BUILD_TESTS=OFF `
+            -DLLAMA_BUILD_EXAMPLES=OFF `
+            ${{ matrix.cmake_args }}
+          cmake --build build --config Release --target llama-cli llama-server llama-bench --parallel
+
+      - name: Package archive (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          STAGE="kerbal-llama-${{ matrix.target }}"
+          mkdir -p "${STAGE}" dist
+          cp build/bin/llama-cli build/bin/llama-server build/bin/llama-bench "${STAGE}/"
+          find build/bin -maxdepth 1 \( -name '*.so*' -o -name '*.dylib' \) -exec cp -P {} "${STAGE}/" \; || true
+          cp kerbal/deploy/llama-cpp/kerbal-chat.jinja kerbal/deploy/llama-cpp/UPSTREAM_COMMIT "${STAGE}/"
+          tar -czf "dist/${STAGE}.tar.gz" "${STAGE}"
+          (cd dist && shasum -a 256 "${STAGE}.tar.gz" > "${STAGE}.sha256")
+
+      - name: Package archive (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $stage = "kerbal-llama-${{ matrix.target }}"
+          New-Item -ItemType Directory -Force -Path $stage, dist | Out-Null
+          $binDir = if (Test-Path "build/bin/Release") { "build/bin/Release" } else { "build/bin" }
+          Copy-Item "$binDir/llama-cli.exe", "$binDir/llama-server.exe", "$binDir/llama-bench.exe" -Destination $stage
+          Get-ChildItem -Path $binDir -Filter "*.dll" -ErrorAction SilentlyContinue | Copy-Item -Destination $stage
+          Copy-Item "kerbal/deploy/llama-cpp/kerbal-chat.jinja", "kerbal/deploy/llama-cpp/UPSTREAM_COMMIT" -Destination $stage
+          Compress-Archive -Path $stage -DestinationPath "dist/$stage.zip" -Force
+          $hash = (Get-FileHash "dist/$stage.zip" -Algorithm SHA256).Hash.ToLower()
+          "$hash  $stage.zip" | Out-File -Encoding ascii "dist/$stage.sha256"
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: kerbal-llama-${{ matrix.target }}
+          path: |
+            dist/kerbal-llama-${{ matrix.target }}.${{ matrix.archive_ext }}
+            dist/kerbal-llama-${{ matrix.target }}.sha256
+
+  release:
+    name: Package SHA256SUMS and Publish Release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all platform archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: kerbal-llama-*
+          merge-multiple: true
+          path: dist
+
+      - name: Generate combined SHA256SUMS
+        shell: bash
+        run: |
+          cd dist
+          sha256sum kerbal-llama-*.tar.gz kerbal-llama-*.zip | sort > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Upload combined SHA256SUMS
+        uses: actions/upload-artifact@v4
+        with:
+          name: kerbal-llama-checksums
+          path: dist/SHA256SUMS
+
+      - name: Attach archives to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/llama-v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/kerbal-llama-*.tar.gz
+            dist/kerbal-llama-*.zip
+            dist/SHA256SUMS
