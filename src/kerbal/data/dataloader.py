@@ -11,7 +11,12 @@ import numpy as np
 import torch
 from torch import Tensor
 
-from kerbal.data.prepare_shards import ShardManifest, verify_shard_manifest
+from kerbal.data.prepare_shards import (
+    SHARD_DTYPE,
+    ShardManifest,
+    shard_dtype_info,
+    verify_shard_manifest,
+)
 
 LOADER_STATE_VERSION = 1
 
@@ -35,47 +40,103 @@ class DataLoaderState:
     world_size: int
 
 
-def _resolve_shard_paths(
+def _entries_from_manifest(
+    manifest_path: Path,
+    split: str,
+    verify_checksums: bool,
+    explicit_dtype: str | None,
+) -> list[tuple[Path, str]]:
+    manifest = (
+        verify_shard_manifest(manifest_path)
+        if verify_checksums
+        else ShardManifest.load(manifest_path)
+    )
+    if explicit_dtype is not None and manifest.dtype != explicit_dtype:
+        raise ValueError(
+            f"Manifest {manifest_path} has dtype={manifest.dtype!r}, "
+            f"which does not match requested dtype={explicit_dtype!r}."
+        )
+    metas = manifest.shards_for_split(split)
+    return [(manifest_path.parent / m.filename, manifest.dtype) for m in metas]
+
+
+def _resolve_single_source(
+    item: str | Path,
+    split: str,
+    verify_checksums: bool,
+    explicit_dtype: str | None,
+) -> list[tuple[Path, str]]:
+    p = Path(item)
+    if p.is_file() and p.suffix == ".json":
+        return _entries_from_manifest(p, split, verify_checksums, explicit_dtype)
+    if p.is_dir():
+        direct_manifest = p / "manifest.json"
+        if direct_manifest.is_file():
+            return _entries_from_manifest(direct_manifest, split, verify_checksums, explicit_dtype)
+        chunk_manifests = sorted(p.glob("chunk_*/manifest.json"))
+        if chunk_manifests:
+            chained: list[tuple[Path, str]] = []
+            for cm in chunk_manifests:
+                chained.extend(_entries_from_manifest(cm, split, verify_checksums, explicit_dtype))
+            return chained
+        prefix = "val_" if split == "val" else "shard_"
+        bins = sorted(p.glob(f"{prefix}*.bin"))
+        if not bins:
+            bins = sorted(p.glob("*.bin"))
+        if not bins:
+            raise FileNotFoundError(f"No .bin shards found in {p}")
+        default_dtype = SHARD_DTYPE if explicit_dtype is None else explicit_dtype
+        return [(b, default_dtype) for b in bins]
+    if p.is_file() and p.suffix == ".bin":
+        default_dtype = SHARD_DTYPE if explicit_dtype is None else explicit_dtype
+        return [(p, default_dtype)]
+    raise FileNotFoundError(f"Shard source not found: {p}")
+
+
+def _resolve_shard_entries(
     source: str | Path | Sequence[str | Path],
     split: str,
     verify_checksums: bool,
-) -> list[Path]:
-    if isinstance(source, (str, Path)):
-        p = Path(source)
-        manifest_path = p / "manifest.json" if p.is_dir() else p
-        if manifest_path.is_file() and manifest_path.suffix == ".json":
-            manifest = (
-                verify_shard_manifest(manifest_path)
-                if verify_checksums
-                else ShardManifest.load(manifest_path)
-            )
-            metas = manifest.shards_for_split(split)
-            if not metas:
-                raise ValueError(f"No shards found for split={split!r} in {manifest_path}")
-            return [manifest_path.parent / m.filename for m in metas]
-        if p.is_file() and p.suffix == ".bin":
-            return [p]
-        if p.is_dir():
-            prefix = "val_" if split == "val" else "shard_"
-            bins = sorted(p.glob(f"{prefix}*.bin"))
-            if not bins:
-                bins = sorted(p.glob("*.bin"))
-            if not bins:
-                raise FileNotFoundError(f"No .bin shards found in {p}")
-            return bins
-        raise FileNotFoundError(f"Shard source not found: {p}")
+    explicit_dtype: str | None = None,
+) -> list[tuple[Path, str]]:
+    if explicit_dtype is not None:
+        shard_dtype_info(explicit_dtype)
 
-    paths = [Path(s) for s in source]
-    if not paths:
+    if isinstance(source, str) and "," in source and not Path(source).exists():
+        parts = [part.strip() for part in source.split(",") if part.strip()]
+        if not parts:
+            raise ValueError("Shard source specification is empty.")
+        entries: list[tuple[Path, str]] = []
+        for part in parts:
+            entries.extend(_resolve_single_source(part, split, verify_checksums, explicit_dtype))
+        if not entries:
+            raise ValueError(f"No shards found for split={split!r} in {source!r}")
+        return entries
+
+    if isinstance(source, (str, Path)):
+        entries = _resolve_single_source(source, split, verify_checksums, explicit_dtype)
+        if not entries:
+            raise ValueError(f"No shards found for split={split!r} in {source}")
+        return entries
+
+    items = list(source)
+    if not items:
         raise ValueError("Shard source sequence is empty.")
-    for path in paths:
-        if not path.is_file():
-            raise FileNotFoundError(f"Shard file not found: {path}")
-    return paths
+    entries = []
+    for item in items:
+        entries.extend(_resolve_single_source(item, split, verify_checksums, explicit_dtype))
+    if not entries:
+        raise ValueError(f"No shards found for split={split!r} across {len(items)} sources.")
+    return entries
 
 
 class ShardDataset:
-    """Zero-copy view over one or more little-endian ``uint16`` ``.bin`` shards."""
+    """Zero-copy view over one or more little-endian ``uint16``/``uint32`` ``.bin`` shards.
+
+    Supports single ``manifest.json`` directories, raw ``.bin`` files, comma-separated
+    manifest/directory lists, sequences of manifests/directories, or a parent directory
+    containing modular ``chunk_*/manifest.json`` subdirectories.
+    """
 
     def __init__(
         self,
@@ -85,26 +146,40 @@ class ShardDataset:
         seq_len: int = 2048,
         verify_checksums: bool = False,
         use_torch_from_file: bool = False,
+        dtype: str | None = None,
     ) -> None:
         if seq_len <= 0:
             raise ValueError(f"seq_len must be positive, got {seq_len}")
         self.split = split
         self.seq_len = int(seq_len)
         self.use_torch_from_file = bool(use_torch_from_file)
-        self.shard_paths = _resolve_shard_paths(source, split=split, verify_checksums=verify_checksums)
+        entries = _resolve_shard_entries(
+            source,
+            split=split,
+            verify_checksums=verify_checksums,
+            explicit_dtype=dtype,
+        )
+        self.shard_paths = [p for p, _ in entries]
+        self.shard_dtypes = [d for _, d in entries]
+        unique_dtypes = set(self.shard_dtypes)
+        self.dtype = next(iter(unique_dtypes)) if len(unique_dtypes) == 1 else "mixed"
 
         self._memmaps: list[np.memmap | Tensor] = []
         self.shard_lengths: list[int] = []
         self.blocks_per_shard: list[int] = []
 
-        for path in self.shard_paths:
+        for path, shard_dtype in entries:
+            _, itemsize, _ = shard_dtype_info(shard_dtype)
             nbytes = path.stat().st_size
-            if nbytes % 2 != 0:
-                raise ValueError(f"Shard {path} has odd byte length {nbytes}; expected uint16.")
-            num_tokens = nbytes // 2
+            if nbytes % itemsize != 0:
+                raise ValueError(
+                    f"Shard {path} has byte length {nbytes} not divisible by {itemsize}; "
+                    f"expected {shard_dtype}."
+                )
+            num_tokens = nbytes // itemsize
             if num_tokens <= 0:
                 continue
-            arr = self._open_shard(path, num_tokens)
+            arr = self._open_shard(path, num_tokens, shard_dtype)
             self._memmaps.append(arr)
             self.shard_lengths.append(num_tokens)
             self.blocks_per_shard.append(max(0, (num_tokens - 1) // self.seq_len))
@@ -121,15 +196,18 @@ class ShardDataset:
                 f"available across {len(self.shard_paths)} shards (total_tokens={self.total_tokens})."
             )
 
-    def _open_shard(self, path: Path, num_tokens: int) -> np.memmap | Tensor:
+    def _open_shard(self, path: Path, num_tokens: int, dtype: str) -> np.memmap | Tensor:
+        np_dtype, _, _ = shard_dtype_info(dtype)
         if self.use_torch_from_file:
-            try:
-                return torch.from_file(
-                    str(path), shared=False, size=num_tokens, dtype=torch.uint16
-                )
-            except Exception:
-                pass
-        return np.memmap(path, dtype="<u2", mode="r", shape=(num_tokens,))
+            torch_dtype = torch.uint16 if dtype == "uint16" else getattr(torch, "uint32", None)
+            if torch_dtype is not None:
+                try:
+                    return torch.from_file(
+                        str(path), shared=False, size=num_tokens, dtype=torch_dtype
+                    )
+                except Exception:
+                    pass
+        return np.memmap(path, dtype=np_dtype, mode="r", shape=(num_tokens,))
 
     def __len__(self) -> int:
         return self.total_blocks
@@ -177,6 +255,7 @@ class ShardDataLoader:
         infinite: bool = True,
         verify_checksums: bool = False,
         use_torch_from_file: bool = False,
+        dtype: str | None = None,
         device: str | torch.device | None = None,
         pin_memory: bool = False,
         rank: int = 0,
@@ -193,6 +272,7 @@ class ShardDataLoader:
             seq_len=seq_len,
             verify_checksums=verify_checksums,
             use_torch_from_file=use_torch_from_file,
+            dtype=dtype,
         )
         self.split = split
         self.batch_size = int(batch_size)
