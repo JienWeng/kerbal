@@ -138,6 +138,7 @@ class ModelConfig:
     use_bitlinear: bool = True
     bitlinear_group_size: int | None = 128
     relu2_l1_weight: float = 1e-5
+    eos_token_id: int | None = None
 
     def __post_init__(self) -> None:
         if self.vocab_size <= 0:
@@ -174,6 +175,10 @@ class ModelConfig:
             raise ValueError(
                 f"bitlinear_group_size must be positive or None, got {self.bitlinear_group_size}"
             )
+        if self.eos_token_id is not None and self.eos_token_id < 0:
+            raise ValueError(
+                f"eos_token_id must be non-negative or None, got {self.eos_token_id}"
+            )
 
     def layer_types(self) -> list[str]:
         """Return per-layer mixer type: 'gqa' every (deltanet_ratio + 1)th layer, else 'deltanet'."""
@@ -201,7 +206,7 @@ class ModelConfig:
                 "ffn_hidden",
                 "max_seq_len",
             },
-            opt_int_fields={"bitlinear_group_size"},
+            opt_int_fields={"bitlinear_group_size", "eos_token_id"},
             float_fields={"rope_theta", "rms_norm_eps", "relu2_l1_weight"},
             bool_fields={"tie_word_embeddings", "use_bitlinear"},
             allowed_fields=set(cls.__dataclass_fields__.keys()),

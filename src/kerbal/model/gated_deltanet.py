@@ -837,6 +837,7 @@ class GatedDeltaNet(nn.Module):
         x: Tensor,
         state: Tensor | None = None,
         chunk_size: int | None = None,
+        doc_ids: Tensor | None = None,
     ) -> tuple[Tensor, Tensor]:
         """Exact chunked WY parallel forward pass.
 
@@ -844,11 +845,19 @@ class GatedDeltaNet(nn.Module):
             x: Input tensor ``[B, T, D]``.
             state: Optional initial state ``S_0`` of shape ``[B, H, head_dim, head_dim]``.
             chunk_size: Override chunk length (defaults to ``self.chunk_size``).
+            doc_ids: Optional per-token document IDs ``[B, T]``. Whenever
+                ``doc_ids[:, t] != doc_ids[:, t - 1]``, recurrent state is reset
+                to zero so tokens in a new document never see state or intra-chunk
+                contributions from any earlier document.
 
         Returns:
             Tuple ``(output, final_state)``.
         """
         b, t, _ = x.shape
+        if doc_ids is not None and tuple(doc_ids.shape) != (b, t):
+            raise ValueError(
+                f"Expected doc_ids of shape {(b, t)}, got {tuple(doc_ids.shape)}"
+            )
         c = min(self.chunk_size if chunk_size is None else int(chunk_size), t)
         q, k, v, g, log_alpha, beta = self._project(x)
         state_dtype = x.dtype if state is None else state.dtype
@@ -864,12 +873,17 @@ class GatedDeltaNet(nn.Module):
             h_cur = state.float().transpose(-1, -2)
 
         pad = (c - (t % c)) % c
+        doc_ids_padded = doc_ids
         if pad > 0:
             q = F.pad(q, (0, 0, 0, pad), value=0.0)
             k = F.pad(k, (0, 0, 0, pad), value=0.0)
             v = F.pad(v, (0, 0, 0, pad), value=0.0)
             log_alpha = F.pad(log_alpha, (0, pad), value=0.0)
             beta = F.pad(beta, (0, pad), value=0.0)
+            if doc_ids_padded is not None:
+                doc_ids_padded = torch.cat(
+                    [doc_ids_padded, doc_ids_padded[:, -1:].expand(b, pad)], dim=1
+                )
 
         n_chunks = (t + pad) // c
         q_c = q.view(b, self.n_heads, n_chunks, c, self.head_dim)
@@ -878,34 +892,73 @@ class GatedDeltaNet(nn.Module):
         la_c = log_alpha.view(b, self.n_heads, n_chunks, c)
         beta_c = beta.view(b, self.n_heads, n_chunks, c)
 
-        gamma = la_c.cumsum(dim=-1)
         strict_tril = torch.tril(torch.ones((c, c), dtype=torch.bool, device=x.device), diagonal=-1)
         tril = torch.tril(torch.ones((c, c), dtype=torch.bool, device=x.device), diagonal=0)
 
-        # Masked before exp() so upper-triangular positive differences never overflow.
-        gamma_diff = gamma.unsqueeze(-1) - gamma.unsqueeze(-2)
-        decay_strict = torch.exp(gamma_diff.masked_fill(~strict_tril, 0.0)) * strict_tril
-        decay_tril = torch.exp(gamma_diff.masked_fill(~tril, 0.0)) * tril
+        if doc_ids_padded is None:
+            gamma = la_c.cumsum(dim=-1)
+            # Masked before exp() so upper-triangular positive differences never overflow.
+            gamma_diff = gamma.unsqueeze(-1) - gamma.unsqueeze(-2)
+            decay_strict = torch.exp(gamma_diff.masked_fill(~strict_tril, 0.0)) * strict_tril
+            decay_tril = torch.exp(gamma_diff.masked_fill(~tril, 0.0)) * tril
 
-        kk = torch.matmul(k_c, k_c.transpose(-1, -2))
-        l_mat = beta_c.unsqueeze(-1) * decay_strict * kk
-        eye = torch.eye(c, dtype=torch.float32, device=x.device)
-        a_mat = eye + l_mat
+            kk = torch.matmul(k_c, k_c.transpose(-1, -2))
+            l_mat = beta_c.unsqueeze(-1) * decay_strict * kk
+            eye = torch.eye(c, dtype=torch.float32, device=x.device)
+            a_mat = eye + l_mat
 
-        exp_gamma = torch.exp(gamma)
-        rhs_w = (beta_c * exp_gamma).unsqueeze(-1) * k_c
-        rhs_u = beta_c.unsqueeze(-1) * v_c
-        rhs = torch.cat([rhs_w, rhs_u], dim=-1)
+            exp_gamma = torch.exp(gamma)
+            rhs_w = (beta_c * exp_gamma).unsqueeze(-1) * k_c
+            rhs_u = beta_c.unsqueeze(-1) * v_c
+            rhs = torch.cat([rhs_w, rhs_u], dim=-1)
 
-        sol = torch.linalg.solve_triangular(a_mat, rhs, upper=False, unitriangular=True)
-        w_all = sol[..., : self.head_dim]
-        u0_all = sol[..., self.head_dim :]
+            sol = torch.linalg.solve_triangular(a_mat, rhs, upper=False, unitriangular=True)
+            w_all = sol[..., : self.head_dim]
+            u0_all = sol[..., self.head_dim :]
 
-        qk = torch.matmul(q_c, k_c.transpose(-1, -2))
-        m_all = decay_tril * qk
-        q_scaled = exp_gamma.unsqueeze(-1) * q_c
-        exp_gamma_end = torch.exp(gamma[..., -1:])
-        k_decay_all = k_c * torch.exp(gamma[..., -1:] - gamma).unsqueeze(-1)
+            qk = torch.matmul(q_c, k_c.transpose(-1, -2))
+            m_all = decay_tril * qk
+            q_scaled = exp_gamma.unsqueeze(-1) * q_c
+            exp_gamma_end = torch.exp(gamma[..., -1:])
+            k_decay_all = k_c * torch.exp(gamma[..., -1:] - gamma).unsqueeze(-1)
+        else:
+            doc_c = doc_ids_padded.view(b, n_chunks, c)
+            doc_prev = torch.cat([doc_c[:, :1, :1], doc_c[:, :-1, -1:]], dim=1)
+            same_as_prev = (doc_c == doc_prev).unsqueeze(1)
+            same_as_end = (doc_c == doc_c[:, :, -1:]).unsqueeze(1)
+            same_doc = (doc_c.unsqueeze(-1) == doc_c.unsqueeze(-2)).unsqueeze(1)
+
+            strict_tril_doc = strict_tril & same_doc
+            tril_doc = tril & same_doc
+
+            # Per-document intra-chunk cumsum: zero contribution from earlier documents.
+            gamma = torch.matmul(tril_doc.to(la_c.dtype), la_c.unsqueeze(-1)).squeeze(-1)
+            gamma_diff = gamma.unsqueeze(-1) - gamma.unsqueeze(-2)
+            decay_strict = (
+                torch.exp(gamma_diff.masked_fill(~strict_tril_doc, 0.0)) * strict_tril_doc
+            )
+            decay_tril = torch.exp(gamma_diff.masked_fill(~tril_doc, 0.0)) * tril_doc
+
+            kk = torch.matmul(k_c, k_c.transpose(-1, -2))
+            l_mat = beta_c.unsqueeze(-1) * decay_strict * kk
+            eye = torch.eye(c, dtype=torch.float32, device=x.device)
+            a_mat = eye + l_mat
+
+            exp_gamma = torch.exp(gamma) * same_as_prev
+            rhs_w = (beta_c * exp_gamma).unsqueeze(-1) * k_c
+            rhs_u = beta_c.unsqueeze(-1) * v_c
+            rhs = torch.cat([rhs_w, rhs_u], dim=-1)
+
+            sol = torch.linalg.solve_triangular(a_mat, rhs, upper=False, unitriangular=True)
+            w_all = sol[..., : self.head_dim]
+            u0_all = sol[..., self.head_dim :]
+
+            qk = torch.matmul(q_c, k_c.transpose(-1, -2))
+            m_all = decay_tril * qk
+            q_scaled = exp_gamma.unsqueeze(-1) * q_c
+            exp_gamma_end = exp_gamma[..., -1:]
+            gamma_to_end = (gamma[..., -1:] - gamma).masked_fill(~same_as_end, 0.0)
+            k_decay_all = k_c * (torch.exp(gamma_to_end) * same_as_end).unsqueeze(-1)
 
         use_triton_scan = (
             self.use_triton_hook
@@ -946,9 +999,14 @@ class GatedDeltaNet(nn.Module):
         self,
         x: Tensor,
         state: Tensor | None = None,
+        doc_ids: Tensor | None = None,
     ) -> tuple[Tensor, Tensor]:
         """Exact step-by-step recurrent forward (used for parity checks and debugging)."""
         b, t, _ = x.shape
+        if doc_ids is not None and tuple(doc_ids.shape) != (b, t):
+            raise ValueError(
+                f"Expected doc_ids of shape {(b, t)}, got {tuple(doc_ids.shape)}"
+            )
         q, k, v, g, log_alpha, beta = self._project(x)
         alpha = torch.exp(log_alpha)
         state_dtype = x.dtype if state is None else state.dtype
@@ -964,6 +1022,10 @@ class GatedDeltaNet(nn.Module):
 
         outputs: list[Tensor] = []
         for idx in range(t):
+            if doc_ids is not None and idx > 0:
+                same_doc = (doc_ids[:, idx] == doc_ids[:, idx - 1]).view(b, 1, 1, 1)
+                s_cur = torch.where(same_doc, s_cur, torch.zeros_like(s_cur))
+
             q_t = q[:, :, idx, :]
             k_t = k[:, :, idx, :]
             v_t = v[:, :, idx, :]
@@ -1014,14 +1076,17 @@ class GatedDeltaNet(nn.Module):
         x: Tensor,
         cache: HybridCache | None = None,
         layer_idx: int | None = None,
+        doc_ids: Tensor | None = None,
     ) -> Tensor:
         if cache is not None:
             if layer_idx is None:
                 raise ValueError("layer_idx is required when cache is provided")
             if x.shape[1] == 1:
                 return self.step(x, cache, layer_idx)
-            out, final_state = self.forward_chunked(x, state=cache.get_deltanet_state(layer_idx))
+            out, final_state = self.forward_chunked(
+                x, state=cache.get_deltanet_state(layer_idx), doc_ids=doc_ids
+            )
             cache.update_deltanet_state(layer_idx, final_state)
             return out
-        out, _ = self.forward_chunked(x, state=None)
+        out, _ = self.forward_chunked(x, state=None, doc_ids=doc_ids)
         return out

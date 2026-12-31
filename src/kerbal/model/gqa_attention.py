@@ -18,11 +18,24 @@ def _apply_rope(x: Tensor, cos: Tensor, sin: Tensor) -> Tensor:
     half = x_f.shape[-1] // 2
     x1 = x_f[..., :half]
     x2 = x_f[..., half:]
-    cos_b = cos.unsqueeze(0).unsqueeze(0)
-    sin_b = sin.unsqueeze(0).unsqueeze(0)
+    if cos.ndim == 2:
+        cos_b = cos.unsqueeze(0).unsqueeze(0)
+        sin_b = sin.unsqueeze(0).unsqueeze(0)
+    else:
+        cos_b = cos.unsqueeze(1)
+        sin_b = sin.unsqueeze(1)
     y1 = x1 * cos_b - x2 * sin_b
     y2 = x1 * sin_b + x2 * cos_b
     return torch.cat([y1, y2], dim=-1).to(x.dtype)
+
+
+def _doc_positions(doc_ids: Tensor) -> Tensor:
+    """Compute per-document 0-indexed token positions of shape ``[B, T]``."""
+    b, t = doc_ids.shape
+    t_idx = torch.arange(t, dtype=torch.long, device=doc_ids.device).unsqueeze(0).expand(b, t)
+    is_start = F.pad(doc_ids[:, 1:] != doc_ids[:, :-1], (1, 0), value=True)
+    doc_start = torch.where(is_start, t_idx, torch.zeros_like(t_idx)).cummax(dim=-1).values
+    return t_idx - doc_start
 
 
 class GQAAttention(nn.Module):
@@ -84,7 +97,10 @@ class GQAAttention(nn.Module):
         self.register_buffer("inv_freq", inv_freq, persistent=False)
 
     def _rope_cos_sin(self, positions: Tensor) -> tuple[Tensor, Tensor]:
-        freqs = torch.outer(positions.float(), self.inv_freq.float())
+        if positions.ndim == 1:
+            freqs = torch.outer(positions.float(), self.inv_freq.float())
+        else:
+            freqs = positions.float().unsqueeze(-1) * self.inv_freq.float()
         return torch.cos(freqs), torch.sin(freqs)
 
     def forward(
@@ -92,8 +108,13 @@ class GQAAttention(nn.Module):
         x: Tensor,
         cache: HybridCache | None = None,
         layer_idx: int | None = None,
+        doc_ids: Tensor | None = None,
     ) -> Tensor:
         b, t, _ = x.shape
+        if doc_ids is not None and tuple(doc_ids.shape) != (b, t):
+            raise ValueError(
+                f"Expected doc_ids of shape {(b, t)}, got {tuple(doc_ids.shape)}"
+            )
 
         q = self.q_proj(x).view(b, t, self.n_heads, self.head_dim).transpose(1, 2)
         k = self.k_proj(x).view(b, t, self.n_kv_heads, self.head_dim).transpose(1, 2)
@@ -103,7 +124,10 @@ class GQAAttention(nn.Module):
         k = self.k_norm(k)
 
         if cache is None:
-            positions = torch.arange(t, dtype=torch.long, device=x.device)
+            if doc_ids is None:
+                positions = torch.arange(t, dtype=torch.long, device=x.device)
+            else:
+                positions = _doc_positions(doc_ids)
         elif t == 1:
             positions = cache.pos_tensor
         else:
@@ -118,7 +142,15 @@ class GQAAttention(nn.Module):
             v_full = v.repeat_interleave(self.n_rep, dim=1) if self.n_rep > 1 else v
             q_sdpa = q.to(k_full.dtype)
             v_full = v_full.to(k_full.dtype)
-            attn_out = F.scaled_dot_product_attention(q_sdpa, k_full, v_full, is_causal=True)
+            if doc_ids is None:
+                attn_out = F.scaled_dot_product_attention(q_sdpa, k_full, v_full, is_causal=True)
+            else:
+                causal_mask = torch.tril(torch.ones((t, t), dtype=torch.bool, device=x.device))
+                same_doc = doc_ids[:, :, None] == doc_ids[:, None, :]
+                attn_mask = (same_doc & causal_mask.unsqueeze(0)).unsqueeze(1)
+                attn_out = F.scaled_dot_product_attention(
+                    q_sdpa, k_full, v_full, attn_mask=attn_mask
+                )
         else:
             if layer_idx is None:
                 raise ValueError("layer_idx is required when cache is provided")

@@ -18,6 +18,22 @@ from kerbal.model.sparse_ffn import KerbalBitLinear
 from kerbal.model.state import HybridCache
 
 
+def compute_doc_boundaries(
+    input_ids: Tensor,
+    eos_token_id: int,
+) -> tuple[Tensor, Tensor]:
+    """Compute per-token document IDs and reset mask from ``eos_token_id``.
+
+    The ``<|eos|>`` token itself belongs to the ending document; the token
+    immediately following ``<|eos|>`` starts a new document and has
+    ``doc_reset_mask == True``.
+    """
+    is_eos = input_ids == eos_token_id
+    doc_reset_mask = F.pad(is_eos[:, :-1], (1, 0), value=False)
+    doc_ids = doc_reset_mask.to(torch.long).cumsum(dim=-1)
+    return doc_ids, doc_reset_mask
+
+
 class KerbalForCausalLM(nn.Module):
     """Scratch 1.58-bit Hybrid Gated DeltaNet + GQA + Double-Sparse ReLU^2 Causal LM."""
 
@@ -114,11 +130,27 @@ class KerbalForCausalLM(nn.Module):
         cache: HybridCache | None = None,
         labels: Tensor | None = None,
         return_aux: bool = False,
+        eos_token_id: int | None = None,
+        reset_on_eos: bool = True,
+        doc_ids: Tensor | None = None,
     ) -> dict[str, Any]:
         """Run forward pass and return logits, optional loss, aux stats, and cache."""
         if input_ids.ndim != 2:
             raise ValueError(f"Expected input_ids of shape [B, T], got {tuple(input_ids.shape)}")
         _, t = input_ids.shape
+
+        doc_reset_mask: Tensor | None = None
+        if doc_ids is not None:
+            if tuple(doc_ids.shape) != tuple(input_ids.shape):
+                raise ValueError(
+                    f"Expected doc_ids of shape {tuple(input_ids.shape)}, got {tuple(doc_ids.shape)}"
+                )
+            doc_reset_mask = F.pad(doc_ids[:, 1:] != doc_ids[:, :-1], (1, 0), value=False)
+        elif cache is None and reset_on_eos:
+            effective_eos_id = self.config.eos_token_id if eos_token_id is None else eos_token_id
+            if effective_eos_id is not None:
+                doc_ids, doc_reset_mask = compute_doc_boundaries(input_ids, effective_eos_id)
+
         x = self.embed_tokens(input_ids)
 
         aux_l1_sum: Tensor | None = None
@@ -126,9 +158,9 @@ class KerbalForCausalLM(nn.Module):
         use_ckpt = self.gradient_checkpointing and self.training and cache is None
         for block in self.layers:
             if use_ckpt:
-                x, aux_l1, sparsity = grad_checkpoint(block, x, use_reentrant=False)
+                x, aux_l1, sparsity = grad_checkpoint(block, x, None, doc_ids, use_reentrant=False)
             else:
-                x, aux_l1, sparsity = block(x, cache=cache)
+                x, aux_l1, sparsity = block(x, cache=cache, doc_ids=doc_ids)
             aux_l1_sum = aux_l1 if aux_l1_sum is None else aux_l1_sum + aux_l1
             sparsity_sum = sparsity if sparsity_sum is None else sparsity_sum + sparsity
 
@@ -154,6 +186,8 @@ class KerbalForCausalLM(nn.Module):
         if labels is not None:
             shift_logits = logits[:, :-1, :].contiguous()
             shift_labels = labels[:, 1:].contiguous()
+            if doc_reset_mask is not None:
+                shift_labels = shift_labels.masked_fill(doc_reset_mask[:, 1:], -100)
             ce_loss = F.cross_entropy(
                 shift_logits.float().view(-1, shift_logits.size(-1)),
                 shift_labels.view(-1),
