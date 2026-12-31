@@ -1,6 +1,7 @@
 model:
   name: "mini-500m"
-  vocab_size: 32768
+  vocab_size: 151936
+  eos_token_id: 151643
   d_model: 1280
   n_layers: 20
   n_heads: 20
@@ -19,12 +20,20 @@ model:
 
 train:
   data_mix:
-    starcoder2: 0.50
-    fineweb_edu: 0.35
-    finemath: 0.15
+    opc_code: 0.30
+    fineweb_edu: 0.25
+    dclm: 0.15
+    cosmopedia_v2: 0.15
+    finemath: 0.10
+    wikipedia: 0.05
   seq_len: 2048
-  micro_batch_size: 4
-  grad_accum_steps: 8
+  anneal_seq_len: 4096
+  micro_batch_size: 8
+  grad_accum_steps: 16
+  teacher_model: "Qwen/Qwen3-4B-Base"
+  distill_alpha: 0.5
+  distill_temp: 2.0
+  distill_topk: 64
   muon_lr: 2.0e-2
   adamw_lr: 3.0e-4
   weight_decay: 0.01
