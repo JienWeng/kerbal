@@ -19,6 +19,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
+from torch.utils.checkpoint import checkpoint as grad_checkpoint
 
 from kerbal.data.dataloader import ShardDataLoader
 from kerbal.train.budget_guard import BudgetConfig, BudgetGuard, sync_to_drive
@@ -201,7 +202,9 @@ class PretrainConfig:
     mixed_precision: str = "bf16"
     device: str = "auto"
     compile_model: bool = False
+    compile_teacher: bool = False
     grad_checkpointing: bool = False
+    lm_head_chunk_size: int | None = 1024
     log_interval: int = 10
     eval_interval: int = 100
     eval_max_batches: int = 16
@@ -386,7 +389,14 @@ def _load_teacher_from_hf(
             "Loading a HuggingFace teacher via --teacher-model requires the 'transformers' "
             "package. Install 'transformers' or pass --teacher-checkpoint with a local Kerbal .pt checkpoint."
         ) from exc
-    return AutoModelForCausalLM.from_pretrained(model_name_or_path, torch_dtype=dtype)
+    try:
+        return AutoModelForCausalLM.from_pretrained(
+            model_name_or_path,
+            torch_dtype=dtype,
+            attn_implementation="sdpa",
+        )
+    except TypeError:
+        return AutoModelForCausalLM.from_pretrained(model_name_or_path, torch_dtype=dtype)
 
 
 def compute_distillation_loss(
@@ -453,6 +463,313 @@ def compute_distillation_loss(
 
     combined = (1.0 - float(alpha)) * ce_loss + float(alpha) * scaled_kl
     return combined, ce_loss, scaled_kl
+
+
+def _get_output_head(model: nn.Module) -> nn.Module | None:
+    get_out = getattr(model, "get_output_embeddings", None)
+    if callable(get_out):
+        head = get_out()
+        if isinstance(head, nn.Module) and isinstance(getattr(head, "weight", None), Tensor):
+            return head
+    lm_head = getattr(model, "lm_head", None)
+    if isinstance(lm_head, nn.Module) and isinstance(getattr(lm_head, "weight", None), Tensor):
+        return lm_head
+    return None
+
+
+def _extract_hidden_states(output: Any) -> Tensor:
+    if isinstance(output, Tensor):
+        return output
+    if isinstance(output, dict):
+        for key in ("hidden_states", "last_hidden_state"):
+            val = output.get(key)
+            if isinstance(val, Tensor):
+                return val
+    last_h = getattr(output, "last_hidden_state", None)
+    if isinstance(last_h, Tensor):
+        return last_h
+    if isinstance(output, (tuple, list)) and output and isinstance(output[0], Tensor):
+        return output[0]
+    raise TypeError(
+        f"Unsupported model forward output type for hidden states: {type(output).__name__}"
+    )
+
+
+def _resolve_teacher_backbone_and_head(
+    teacher: nn.Module,
+) -> tuple[nn.Module | None, nn.Module | None, str]:
+    """Identify how to extract teacher hidden states without materializing full logits.
+
+    Returns ``(runner_module, lm_head, mode)`` where ``mode`` is one of:
+    - ``"kerbal_hidden"``: Kerbal-style model supporting ``forward(..., return_hidden_states=True)``
+    - ``"hf_backbone"``: HF CausalLM with separate ``model``/``base_model`` and ``lm_head``
+    - ``"logits"``: Fallback calling ``teacher(input_ids)`` and reading ``.logits``
+    """
+    head = _get_output_head(teacher)
+    if head is None:
+        return None, None, "logits"
+
+    if callable(getattr(teacher, "forward_hidden", None)):
+        return teacher, head, "kerbal_hidden"
+
+    for attr in ("model", "base_model"):
+        backbone = getattr(teacher, attr, None)
+        if isinstance(backbone, nn.Module) and backbone is not teacher:
+            return backbone, head, "hf_backbone"
+
+    return None, None, "logits"
+
+
+def _project_teacher_chunk(teacher_lm_head: nn.Module, hidden_chunk: Tensor) -> Tensor:
+    weight = getattr(teacher_lm_head, "weight", None)
+    h_in = (
+        hidden_chunk
+        if not isinstance(weight, Tensor) or hidden_chunk.dtype == weight.dtype
+        else hidden_chunk.to(weight.dtype)
+    )
+    return teacher_lm_head(h_in)
+
+
+def compute_chunked_lm_head_loss(
+    hidden_states: Tensor,
+    lm_head_weight: Tensor,
+    labels: Tensor,
+    *,
+    lm_head_bias: Tensor | None = None,
+    chunk_size: int = 1024,
+    ignore_index: int = -100,
+    teacher_hidden_states: Tensor | None = None,
+    teacher_lm_head: nn.Module | None = None,
+    teacher_logits: Tensor | None = None,
+    distill_alpha: float = 0.0,
+    distill_temp: float = 2.0,
+    distill_topk: int | None = None,
+) -> tuple[Tensor, Tensor, Tensor]:
+    """Compute exact CE + optional (Top-K or full) KL loss in token chunks.
+
+    Materializes only ``[chunk_size, vocab_size]`` logits at a time and uses
+    activation checkpointing across chunks so peak logits VRAM stays
+    ``O(chunk_size * vocab_size)`` in both forward and backward passes.
+
+    Returns ``(combined_loss, ce_loss, scaled_kl_loss)`` matching
+    ``compute_distillation_loss`` (with ``scaled_kl_loss == 0`` when no teacher
+    is supplied).
+    """
+    if chunk_size <= 0:
+        raise ValueError(f"lm_head_chunk_size must be positive, got {chunk_size}")
+    if not (0.0 <= distill_alpha <= 1.0):
+        raise ValueError(f"distill_alpha must be in [0.0, 1.0], got {distill_alpha}")
+    if distill_temp <= 0.0:
+        raise ValueError(f"distill_temp must be positive, got {distill_temp}")
+    if distill_topk is not None and distill_topk <= 0:
+        raise ValueError(f"distill_topk must be positive or None, got {distill_topk}")
+    if teacher_hidden_states is not None and teacher_logits is not None:
+        raise ValueError("Provide at most one of teacher_hidden_states or teacher_logits.")
+    if teacher_hidden_states is not None and teacher_lm_head is None:
+        raise ValueError("teacher_lm_head is required when teacher_hidden_states is provided.")
+
+    vocab_size = int(lm_head_weight.shape[0])
+    if teacher_logits is not None and teacher_logits.size(-1) != vocab_size:
+        raise ValueError(
+            f"Teacher logit vocab dimension ({teacher_logits.size(-1)}) does not match "
+            f"student logit vocab dimension ({vocab_size}). Online teacher logit "
+            "KL distillation requires matching tokenizer/vocabulary sizes."
+        )
+    if teacher_lm_head is not None:
+        t_weight = getattr(teacher_lm_head, "weight", None)
+        if isinstance(t_weight, Tensor) and t_weight.ndim >= 2 and int(t_weight.shape[0]) != vocab_size:
+            raise ValueError(
+                f"Teacher lm_head vocab dimension ({int(t_weight.shape[0])}) does not match "
+                f"student logit vocab dimension ({vocab_size})."
+            )
+
+    h_flat = hidden_states.reshape(-1, hidden_states.size(-1))
+    y_flat = labels.reshape(-1)
+    n_tokens = int(h_flat.size(0))
+
+    has_teacher = (teacher_hidden_states is not None) or (teacher_logits is not None)
+    t_h_flat = (
+        teacher_hidden_states.detach().reshape(-1, teacher_hidden_states.size(-1))
+        if teacher_hidden_states is not None
+        else None
+    )
+    t_l_flat = (
+        teacher_logits.detach().reshape(-1, teacher_logits.size(-1))
+        if teacher_logits is not None
+        else None
+    )
+
+    valid_mask = y_flat != ignore_index
+    num_valid = int(valid_mask.sum().item())
+    if num_valid == 0:
+        zero_detached = h_flat.new_zeros((), dtype=torch.float32)
+        if torch.is_grad_enabled() and (
+            h_flat.requires_grad
+            or lm_head_weight.requires_grad
+            or (lm_head_bias is not None and lm_head_bias.requires_grad)
+        ):
+            zero_diff = (h_flat.float().sum() * 0.0) + (lm_head_weight.float().sum() * 0.0)
+            if lm_head_bias is not None:
+                zero_diff = zero_diff + (lm_head_bias.float().sum() * 0.0)
+            return zero_diff, zero_detached, zero_detached
+        return zero_detached, zero_detached, zero_detached
+
+    inv_valid = 1.0 / float(num_valid)
+    alpha = float(distill_alpha) if has_teacher else 0.0
+    inv_t = 1.0 / float(distill_temp)
+    t_sq = float(distill_temp) ** 2
+    use_topk = has_teacher and distill_topk is not None and int(distill_topk) < vocab_size
+
+    grad_needed = torch.is_grad_enabled() and (
+        h_flat.requires_grad
+        or lm_head_weight.requires_grad
+        or (lm_head_bias is not None and lm_head_bias.requires_grad)
+    )
+    use_ckpt = grad_needed and n_tokens > chunk_size
+    is_t_hidden = t_h_flat is not None
+
+    total_loss: Tensor | None = None
+    total_ce = h_flat.new_zeros((), dtype=torch.float32)
+    total_kl = h_flat.new_zeros((), dtype=torch.float32)
+
+    for start in range(0, n_tokens, chunk_size):
+        end = min(start + chunk_size, n_tokens)
+        h_c = h_flat[start:end]
+        y_c = y_flat[start:end]
+
+        if not has_teacher:
+
+            def _ce_chunk(
+                hc: Tensor,
+                w: Tensor,
+                b: Tensor | None,
+                yc: Tensor,
+            ) -> Tensor:
+                h_in = hc if hc.dtype == w.dtype else hc.to(w.dtype)
+                logits_c = F.linear(h_in, w, b).float()
+                ce_sum = F.cross_entropy(logits_c, yc, ignore_index=ignore_index, reduction="sum")
+                return ce_sum * inv_valid
+
+            if use_ckpt:
+                ce_c = grad_checkpoint(
+                    _ce_chunk, h_c, lm_head_weight, lm_head_bias, y_c, use_reentrant=False
+                )
+            else:
+                ce_c = _ce_chunk(h_c, lm_head_weight, lm_head_bias, y_c)
+
+            total_loss = ce_c if total_loss is None else total_loss + ce_c
+            total_ce = total_ce + ce_c.detach()
+        elif use_topk:
+            assert distill_topk is not None
+            with torch.no_grad():
+                if t_h_flat is not None:
+                    assert teacher_lm_head is not None
+                    t_logits_c = _project_teacher_chunk(teacher_lm_head, t_h_flat[start:end])
+                else:
+                    assert t_l_flat is not None
+                    t_logits_c = t_l_flat[start:end]
+                t_top_vals, t_top_idx = torch.topk(
+                    t_logits_c.float(), k=int(distill_topk), dim=-1
+                )
+                t_probs_c = F.softmax(t_top_vals * inv_t, dim=-1)
+                del t_logits_c, t_top_vals
+
+            def _ce_topk_kl_chunk(
+                hc: Tensor,
+                w: Tensor,
+                b: Tensor | None,
+                yc: Tensor,
+                top_idx: Tensor,
+                t_probs: Tensor,
+            ) -> tuple[Tensor, Tensor, Tensor]:
+                h_in = hc if hc.dtype == w.dtype else hc.to(w.dtype)
+                s_logits_c = F.linear(h_in, w, b).float()
+                ce_sum = F.cross_entropy(
+                    s_logits_c, yc, ignore_index=ignore_index, reduction="sum"
+                )
+                s_top_vals = torch.gather(s_logits_c, dim=-1, index=top_idx)
+                s_log_probs = F.log_softmax(s_top_vals * inv_t, dim=-1)
+                kl_per_tok = F.kl_div(
+                    s_log_probs, t_probs, reduction="none", log_target=False
+                ).sum(dim=-1)
+                valid_c = (yc != ignore_index).to(kl_per_tok.dtype)
+                kl_sum = (kl_per_tok * valid_c).sum() * t_sq
+                ce_scaled = ce_sum * inv_valid
+                kl_scaled = kl_sum * inv_valid
+                comb_scaled = (1.0 - alpha) * ce_scaled + alpha * kl_scaled
+                return comb_scaled, ce_scaled.detach(), kl_scaled.detach()
+
+            if use_ckpt:
+                comb_c, ce_c_det, kl_c_det = grad_checkpoint(
+                    _ce_topk_kl_chunk,
+                    h_c,
+                    lm_head_weight,
+                    lm_head_bias,
+                    y_c,
+                    t_top_idx,
+                    t_probs_c,
+                    use_reentrant=False,
+                )
+            else:
+                comb_c, ce_c_det, kl_c_det = _ce_topk_kl_chunk(
+                    h_c, lm_head_weight, lm_head_bias, y_c, t_top_idx, t_probs_c
+                )
+            total_loss = comb_c if total_loss is None else total_loss + comb_c
+            total_ce = total_ce + ce_c_det
+            total_kl = total_kl + kl_c_det
+        else:
+            t_src_c = t_h_flat[start:end] if is_t_hidden else t_l_flat[start:end]  # type: ignore[index]
+
+            def _ce_full_kl_chunk(
+                hc: Tensor,
+                w: Tensor,
+                b: Tensor | None,
+                yc: Tensor,
+                t_src: Tensor,
+            ) -> tuple[Tensor, Tensor, Tensor]:
+                with torch.no_grad():
+                    if is_t_hidden:
+                        assert teacher_lm_head is not None
+                        t_logits_c = _project_teacher_chunk(teacher_lm_head, t_src)
+                    else:
+                        t_logits_c = t_src
+                    t_probs = F.softmax(t_logits_c.float() * inv_t, dim=-1)
+                h_in = hc if hc.dtype == w.dtype else hc.to(w.dtype)
+                s_logits_c = F.linear(h_in, w, b).float()
+                ce_sum = F.cross_entropy(
+                    s_logits_c, yc, ignore_index=ignore_index, reduction="sum"
+                )
+                s_log_probs = F.log_softmax(s_logits_c * inv_t, dim=-1)
+                kl_per_tok = F.kl_div(
+                    s_log_probs, t_probs, reduction="none", log_target=False
+                ).sum(dim=-1)
+                valid_c = (yc != ignore_index).to(kl_per_tok.dtype)
+                kl_sum = (kl_per_tok * valid_c).sum() * t_sq
+                ce_scaled = ce_sum * inv_valid
+                kl_scaled = kl_sum * inv_valid
+                comb_scaled = (1.0 - alpha) * ce_scaled + alpha * kl_scaled
+                return comb_scaled, ce_scaled.detach(), kl_scaled.detach()
+
+            if use_ckpt:
+                comb_c, ce_c_det, kl_c_det = grad_checkpoint(
+                    _ce_full_kl_chunk,
+                    h_c,
+                    lm_head_weight,
+                    lm_head_bias,
+                    y_c,
+                    t_src_c,
+                    use_reentrant=False,
+                )
+            else:
+                comb_c, ce_c_det, kl_c_det = _ce_full_kl_chunk(
+                    h_c, lm_head_weight, lm_head_bias, y_c, t_src_c
+                )
+            total_loss = comb_c if total_loss is None else total_loss + comb_c
+            total_ce = total_ce + ce_c_det
+            total_kl = total_kl + kl_c_det
+
+    assert total_loss is not None
+    return total_loss, total_ce, total_kl
 
 
 def _extract_loss_and_aux(
@@ -523,6 +840,10 @@ class KerbalTrainer:
             raise ValueError(
                 f"anneal_seq_len must be positive or None, got {config.anneal_seq_len}"
             )
+        if config.lm_head_chunk_size is not None and config.lm_head_chunk_size <= 0:
+            raise ValueError(
+                f"lm_head_chunk_size must be positive or None, got {config.lm_head_chunk_size}"
+            )
 
         self.config = config
         self.device = resolve_device(config.device)
@@ -536,9 +857,15 @@ class KerbalTrainer:
         if callable(set_gc):
             set_gc(bool(config.grad_checkpointing))
         if config.compile_model and self.device.type == "cuda":
-            self._forward_model: nn.Module = torch.compile(self.model)  # type: ignore[assignment]
+            self._forward_model: nn.Module = torch.compile(self.model, dynamic=False)  # type: ignore[assignment]
         else:
             self._forward_model = self.model
+        self._student_lm_head: nn.Module | None = _get_output_head(self.model)
+        self._supports_chunked_lm_head: bool = (
+            config.lm_head_chunk_size is not None
+            and callable(getattr(self.model, "forward_hidden", None))
+            and self._student_lm_head is not None
+        )
         self.train_loader = train_loader
         self.val_loader = val_loader
         self.model_config_dict = model_config_dict or {}
@@ -634,6 +961,20 @@ class KerbalTrainer:
             for p in resolved_teacher.parameters():
                 p.grad = None
             self.teacher_model = resolved_teacher
+            t_runner, t_head, t_mode = _resolve_teacher_backbone_and_head(resolved_teacher)
+            self._teacher_mode: str = t_mode
+            self._teacher_lm_head: nn.Module | None = t_head
+            raw_t_runner: nn.Module = t_runner if t_runner is not None else resolved_teacher
+            if config.compile_teacher and self.device.type == "cuda":
+                self._teacher_runner: nn.Module | None = torch.compile(  # type: ignore[assignment]
+                    raw_t_runner, dynamic=False
+                )
+            else:
+                self._teacher_runner = raw_t_runner
+        else:
+            self._teacher_mode = "none"
+            self._teacher_lm_head = None
+            self._teacher_runner = None
 
         self.output_dir = Path(config.output_dir)
         self.output_dir.mkdir(parents=True, exist_ok=True)
@@ -704,12 +1045,36 @@ class KerbalTrainer:
             guard_kwargs["clock"] = clock
         self.budget_guard = BudgetGuard(b_cfg, **guard_kwargs)
 
-    def _call_model(self, input_ids: Tensor, labels: Tensor) -> Any:
+    def _call_model(
+        self,
+        input_ids: Tensor,
+        labels: Tensor,
+        *,
+        return_hidden_states: bool = False,
+    ) -> Any:
         del labels
+        if return_hidden_states:
+            return self._forward_model(input_ids, return_aux=True, return_hidden_states=True)
         try:
             return self._forward_model(input_ids, return_aux=True)
         except TypeError:
             return self._forward_model(input_ids)
+
+    @torch.no_grad()
+    def _forward_teacher(self, input_ids: Tensor) -> tuple[Tensor | None, Tensor | None]:
+        """Run frozen teacher and return ``(teacher_hidden_states, teacher_logits)``."""
+        assert self.teacher_model is not None and self._teacher_runner is not None
+        if self._teacher_mode == "kerbal_hidden":
+            out = self._teacher_runner(input_ids, return_hidden_states=True)
+            return _extract_hidden_states(out), None
+        if self._teacher_mode == "hf_backbone":
+            try:
+                out = self._teacher_runner(input_ids=input_ids, use_cache=False)
+            except TypeError:
+                out = self._teacher_runner(input_ids)
+            return _extract_hidden_states(out), None
+        out = self._teacher_runner(input_ids)
+        return None, _extract_logits(out)
 
     @torch.no_grad()
     def evaluate(self, val_loader: Any | None = None, max_batches: int | None = None) -> dict[str, float]:
@@ -733,8 +1098,23 @@ class KerbalTrainer:
                 input_ids = input_ids.to(self.device)
                 labels = labels.to(self.device)
                 with _autocast_ctx(self.device, self.config.mixed_precision):
-                    out = self._call_model(input_ids, labels)
-                loss, _aux, _sp = _extract_loss_and_aux(out, labels)
+                    if self._supports_chunked_lm_head:
+                        assert (
+                            self._student_lm_head is not None
+                            and self.config.lm_head_chunk_size is not None
+                        )
+                        out = self._call_model(input_ids, labels, return_hidden_states=True)
+                        student_hidden = _extract_hidden_states(out)
+                        loss, _, _ = compute_chunked_lm_head_loss(
+                            student_hidden,
+                            self._student_lm_head.weight,  # type: ignore[arg-type]
+                            labels,
+                            lm_head_bias=getattr(self._student_lm_head, "bias", None),
+                            chunk_size=self.config.lm_head_chunk_size,
+                        )
+                    else:
+                        out = self._call_model(input_ids, labels)
+                        loss, _aux, _sp = _extract_loss_and_aux(out, labels)
                 valid = int((labels != -100).sum().item())
                 if valid > 0:
                     total_loss += float(loss.detach().item()) * valid
@@ -977,26 +1357,60 @@ class KerbalTrainer:
                         input_ids = input_ids.to(self.device)
                         labels = labels.to(self.device)
                         if self.teacher_model is not None:
-                            with torch.no_grad(), _autocast_ctx(self.device, self.config.mixed_precision):
-                                teacher_out = self.teacher_model(input_ids)
-                            teacher_logits = _extract_logits(teacher_out)
-                            with _autocast_ctx(self.device, self.config.mixed_precision):
-                                out = self._call_model(input_ids, labels)
-                                student_logits = _extract_logits(out)
-                                aux_l1, sp = _extract_aux(out)
-                                primary_loss, ce_loss, kl_loss = compute_distillation_loss(
-                                    student_logits,
-                                    teacher_logits,
-                                    labels,
-                                    alpha=self.config.distill_alpha,
-                                    temperature=self.config.distill_temp,
-                                    topk=self.config.distill_topk,
+                            if self._supports_chunked_lm_head:
+                                assert (
+                                    self._student_lm_head is not None
+                                    and self.config.lm_head_chunk_size is not None
                                 )
-                                total_loss = primary_loss
-                                if aux_l1 is not None and sched_state.l1_weight > 0.0:
-                                    total_loss = total_loss + sched_state.l1_weight * aux_l1
-                                scaled_loss = total_loss / float(active_grad_accum)
-                            scaled_loss.backward()
+                                with _autocast_ctx(self.device, self.config.mixed_precision):
+                                    teacher_hidden, teacher_logits = self._forward_teacher(input_ids)
+                                    out = self._call_model(
+                                        input_ids, labels, return_hidden_states=True
+                                    )
+                                    student_hidden = _extract_hidden_states(out)
+                                    aux_l1, sp = _extract_aux(out)
+                                    primary_loss, ce_loss, kl_loss = compute_chunked_lm_head_loss(
+                                        student_hidden,
+                                        self._student_lm_head.weight,  # type: ignore[arg-type]
+                                        labels,
+                                        lm_head_bias=getattr(self._student_lm_head, "bias", None),
+                                        chunk_size=self.config.lm_head_chunk_size,
+                                        teacher_hidden_states=teacher_hidden,
+                                        teacher_lm_head=self._teacher_lm_head,
+                                        teacher_logits=teacher_logits,
+                                        distill_alpha=self.config.distill_alpha,
+                                        distill_temp=self.config.distill_temp,
+                                        distill_topk=self.config.distill_topk,
+                                    )
+                                    total_loss = primary_loss
+                                    if aux_l1 is not None and sched_state.l1_weight > 0.0:
+                                        total_loss = total_loss + sched_state.l1_weight * aux_l1
+                                    scaled_loss = total_loss / float(active_grad_accum)
+                                scaled_loss.backward()
+                            else:
+                                with (
+                                    torch.no_grad(),
+                                    _autocast_ctx(self.device, self.config.mixed_precision),
+                                ):
+                                    teacher_out = self.teacher_model(input_ids)
+                                teacher_logits = _extract_logits(teacher_out)
+                                with _autocast_ctx(self.device, self.config.mixed_precision):
+                                    out = self._call_model(input_ids, labels)
+                                    student_logits = _extract_logits(out)
+                                    aux_l1, sp = _extract_aux(out)
+                                    primary_loss, ce_loss, kl_loss = compute_distillation_loss(
+                                        student_logits,
+                                        teacher_logits,
+                                        labels,
+                                        alpha=self.config.distill_alpha,
+                                        temperature=self.config.distill_temp,
+                                        topk=self.config.distill_topk,
+                                    )
+                                    total_loss = primary_loss
+                                    if aux_l1 is not None and sched_state.l1_weight > 0.0:
+                                        total_loss = total_loss + sched_state.l1_weight * aux_l1
+                                    scaled_loss = total_loss / float(active_grad_accum)
+                                scaled_loss.backward()
 
                             loss_det = primary_loss.detach()
                             ce_det = ce_loss.detach()
@@ -1006,8 +1420,26 @@ class KerbalTrainer:
                             accum_kl_t = kl_det if accum_kl_t is None else accum_kl_t + kl_det
                         else:
                             with _autocast_ctx(self.device, self.config.mixed_precision):
-                                out = self._call_model(input_ids, labels)
-                                ce_loss, aux_l1, sp = _extract_loss_and_aux(out, labels)
+                                if self._supports_chunked_lm_head:
+                                    assert (
+                                        self._student_lm_head is not None
+                                        and self.config.lm_head_chunk_size is not None
+                                    )
+                                    out = self._call_model(
+                                        input_ids, labels, return_hidden_states=True
+                                    )
+                                    student_hidden = _extract_hidden_states(out)
+                                    aux_l1, sp = _extract_aux(out)
+                                    ce_loss, _, _ = compute_chunked_lm_head_loss(
+                                        student_hidden,
+                                        self._student_lm_head.weight,  # type: ignore[arg-type]
+                                        labels,
+                                        lm_head_bias=getattr(self._student_lm_head, "bias", None),
+                                        chunk_size=self.config.lm_head_chunk_size,
+                                    )
+                                else:
+                                    out = self._call_model(input_ids, labels)
+                                    ce_loss, aux_l1, sp = _extract_loss_and_aux(out, labels)
                                 total_loss = ce_loss
                                 if aux_l1 is not None and sched_state.l1_weight > 0.0:
                                     total_loss = total_loss + sched_state.l1_weight * aux_l1
@@ -1172,6 +1604,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--device", type=str, default="auto", help="Device: auto, cuda, xla, cpu.")
     parser.add_argument("--compile", action="store_true", help="Enable torch.compile on CUDA.")
     parser.add_argument(
+        "--compile-teacher",
+        action="store_true",
+        help="Enable torch.compile on the frozen teacher backbone on CUDA.",
+    )
+    parser.add_argument(
+        "--lm-head-chunk-size",
+        type=int,
+        default=None,
+        help="Token chunk size for memory-efficient chunked LM-head CE/KL loss (0 disables chunking; default: 1024).",
+    )
+    parser.add_argument(
         "--grad-checkpointing",
         action="store_true",
         help="Enable per-block activation checkpointing to reduce VRAM/HBM usage.",
@@ -1270,6 +1713,12 @@ def main(argv: list[str] | None = None) -> int:
     pre_cfg.device = args.device
     if args.compile:
         pre_cfg.compile_model = True
+    if args.compile_teacher:
+        pre_cfg.compile_teacher = True
+    if args.lm_head_chunk_size is not None:
+        pre_cfg.lm_head_chunk_size = (
+            None if args.lm_head_chunk_size == 0 else args.lm_head_chunk_size
+        )
     if args.grad_checkpointing:
         pre_cfg.grad_checkpointing = True
     pre_cfg.batch_size = args.batch_size

@@ -36,6 +36,7 @@ from kerbal.train.trainer import (
     KerbalTrainer,
     LiveVitals,
     PretrainConfig,
+    compute_chunked_lm_head_loss,
     compute_distillation_loss,
 )
 from kerbal.train.xla_utils import (
@@ -68,6 +69,7 @@ __all__ = [
     "WSDScheduler",
     "collate_preference_batch",
     "collate_sft_batch",
+    "compute_chunked_lm_head_loss",
     "compute_distillation_loss",
     "compute_simpo_loss",
     "format_chat_and_mask",

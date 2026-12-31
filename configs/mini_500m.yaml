@@ -15,7 +15,7 @@ model:
   rms_norm_eps: 1.0e-6
   tie_word_embeddings: true
   use_bitlinear: true
-  bitlinear_group_size: 128
+  bitlinear_group_size: 256
   relu2_l1_weight: 1.0e-5
 
 train:
@@ -34,8 +34,12 @@ train:
   distill_alpha: 0.5
   distill_temp: 2.0
   distill_topk: 64
-  muon_lr: 2.0e-2
-  adamw_lr: 3.0e-4
+  lm_head_chunk_size: 1024
+  compile_model: true
+  compile_teacher: true
+  grad_checkpointing: false
+  muon_lr: 3.5e-2
+  adamw_lr: 4.0e-4
   weight_decay: 0.01
   muon_momentum: 0.95
   muon_ns_steps: 5

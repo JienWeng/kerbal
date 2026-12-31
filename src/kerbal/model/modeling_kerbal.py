@@ -18,6 +18,23 @@ from kerbal.model.sparse_ffn import KerbalBitLinear
 from kerbal.model.state import HybridCache
 
 
+@torch.library.custom_op("kerbal::doc_boundaries", mutates_args=())
+def _doc_boundaries_op(input_ids: Tensor, eos_token_id: int) -> tuple[Tensor, Tensor]:
+    is_eos = input_ids == eos_token_id
+    doc_reset_mask = F.pad(is_eos[:, :-1], (1, 0), value=False)
+    doc_ids = doc_reset_mask.to(torch.long).cumsum(dim=-1)
+    return doc_ids, doc_reset_mask
+
+
+@_doc_boundaries_op.register_fake
+def _doc_boundaries_fake(input_ids: Tensor, eos_token_id: int) -> tuple[Tensor, Tensor]:
+    del eos_token_id
+    return (
+        torch.empty_like(input_ids, dtype=torch.long),
+        torch.empty_like(input_ids, dtype=torch.bool),
+    )
+
+
 def compute_doc_boundaries(
     input_ids: Tensor,
     eos_token_id: int,
@@ -28,6 +45,8 @@ def compute_doc_boundaries(
     immediately following ``<|eos|>`` starts a new document and has
     ``doc_reset_mask == True``.
     """
+    if torch.compiler.is_compiling() and input_ids.is_cuda:
+        return _doc_boundaries_op(input_ids, int(eos_token_id))
     is_eos = input_ids == eos_token_id
     doc_reset_mask = F.pad(is_eos[:, :-1], (1, 0), value=False)
     doc_ids = doc_reset_mask.to(torch.long).cumsum(dim=-1)
@@ -124,17 +143,19 @@ class KerbalForCausalLM(nn.Module):
             total += p.numel()
         return total
 
-    def forward(
+    def get_output_embeddings(self) -> nn.Linear:
+        """Return the output LM-head projection module."""
+        return self.lm_head
+
+    def forward_hidden(
         self,
         input_ids: Tensor,
         cache: HybridCache | None = None,
-        labels: Tensor | None = None,
-        return_aux: bool = False,
         eos_token_id: int | None = None,
         reset_on_eos: bool = True,
         doc_ids: Tensor | None = None,
     ) -> dict[str, Any]:
-        """Run forward pass and return logits, optional loss, aux stats, and cache."""
+        """Run backbone forward pass up to final RMSNorm without materializing full logits."""
         if input_ids.ndim != 2:
             raise ValueError(f"Expected input_ids of shape [B, T], got {tuple(input_ids.shape)}")
         _, t = input_ids.shape
@@ -168,20 +189,61 @@ class KerbalForCausalLM(nn.Module):
             cache.advance(t)
 
         x = self.norm(x)
-        if x.dtype != self.lm_head.weight.dtype:
-            x = x.to(self.lm_head.weight.dtype)
-        logits = self.lm_head(x)
 
         n_layers = float(len(self.layers))
-        mean_aux_l1 = aux_l1_sum / n_layers if aux_l1_sum is not None else logits.new_zeros(())
-        mean_sparsity = (
-            sparsity_sum / n_layers if sparsity_sum is not None else logits.new_zeros(())
-        )
+        mean_aux_l1 = aux_l1_sum / n_layers if aux_l1_sum is not None else x.new_zeros(())
+        mean_sparsity = sparsity_sum / n_layers if sparsity_sum is not None else x.new_zeros(())
+        return {
+            "hidden_states": x,
+            "cache": cache,
+            "aux_l1_loss": mean_aux_l1,
+            "sparsity": mean_sparsity,
+            "doc_reset_mask": doc_reset_mask,
+        }
 
-        out: dict[str, Any] = {
+    def forward(
+        self,
+        input_ids: Tensor,
+        cache: HybridCache | None = None,
+        labels: Tensor | None = None,
+        return_aux: bool = False,
+        return_hidden_states: bool = False,
+        eos_token_id: int | None = None,
+        reset_on_eos: bool = True,
+        doc_ids: Tensor | None = None,
+    ) -> dict[str, Any]:
+        """Run forward pass and return logits (or hidden states), optional loss, aux stats, and cache."""
+        hidden_out = self.forward_hidden(
+            input_ids,
+            cache=cache,
+            eos_token_id=eos_token_id,
+            reset_on_eos=reset_on_eos,
+            doc_ids=doc_ids,
+        )
+        x: Tensor = hidden_out["hidden_states"]
+        mean_aux_l1: Tensor = hidden_out["aux_l1_loss"]
+        mean_sparsity: Tensor = hidden_out["sparsity"]
+        doc_reset_mask: Tensor | None = hidden_out["doc_reset_mask"]
+
+        if return_hidden_states and labels is None:
+            out: dict[str, Any] = {
+                "hidden_states": x,
+                "cache": cache,
+            }
+            if return_aux:
+                out["aux_l1_loss"] = mean_aux_l1
+                out["sparsity"] = mean_sparsity
+            return out
+
+        x_head = x if x.dtype == self.lm_head.weight.dtype else x.to(self.lm_head.weight.dtype)
+        logits = self.lm_head(x_head)
+
+        out = {
             "logits": logits,
             "cache": cache,
         }
+        if return_hidden_states:
+            out["hidden_states"] = x
 
         if labels is not None:
             shift_logits = logits[:, :-1, :].contiguous()

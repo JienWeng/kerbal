@@ -43,6 +43,7 @@ def test_mini500m_yaml_qwen3_kl_defaults_and_cli_flags() -> None:
     assert m_cfg.name == "mini-500m"
     assert m_cfg.vocab_size == 151936
     assert m_cfg.eos_token_id == 151643
+    assert m_cfg.bitlinear_group_size == 256
 
     assert t_cfg.seq_len == 2048
     assert t_cfg.anneal_seq_len == 4096
@@ -54,6 +55,14 @@ def test_mini500m_yaml_qwen3_kl_defaults_and_cli_flags() -> None:
     assert t_cfg.distill_alpha == pytest.approx(0.5)
     assert t_cfg.distill_temp == pytest.approx(2.0)
     assert t_cfg.distill_topk == 64
+    assert t_cfg.lm_head_chunk_size == 1024
+    assert t_cfg.compile_model is True
+    assert t_cfg.compile_teacher is True
+    assert t_cfg.grad_checkpointing is False
+    assert t_cfg.muon_lr == pytest.approx(0.035)
+    assert t_cfg.adamw_lr == pytest.approx(4e-4)
+    assert t_cfg.weight_decay == pytest.approx(0.01)
+    assert t_cfg.muon_momentum == pytest.approx(0.95)
 
     assert t_cfg.data_mix == {
         "opc_code": pytest.approx(0.30),
@@ -79,6 +88,12 @@ def test_mini500m_yaml_qwen3_kl_defaults_and_cli_flags() -> None:
     assert pre_cfg.grad_accum_steps == 16
     assert pre_cfg.teacher_model == "Qwen/Qwen3-4B-Base"
     assert pre_cfg.distill_topk == 64
+    assert pre_cfg.lm_head_chunk_size == 1024
+    assert pre_cfg.compile_model is True
+    assert pre_cfg.compile_teacher is True
+    assert pre_cfg.grad_checkpointing is False
+    assert pre_cfg.muon_lr == pytest.approx(0.035)
+    assert pre_cfg.adamw_lr == pytest.approx(4e-4)
     assert pre_cfg.cloud_sync_cmd is None
 
     # CLI flags parse cleanly
@@ -88,11 +103,16 @@ def test_mini500m_yaml_qwen3_kl_defaults_and_cli_flags() -> None:
             "/tmp/data",
             "--anneal-seq-len",
             "4096",
+            "--lm-head-chunk-size",
+            "512",
+            "--compile-teacher",
             "--cloud-sync-cmd",
             "hf upload repo {ckpt_path} ckpts/{tag}.pt --commit-message step-{step}",
         ]
     )
     assert args.anneal_seq_len == 4096
+    assert args.lm_head_chunk_size == 512
+    assert args.compile_teacher is True
     assert args.cloud_sync_cmd == (
         "hf upload repo {ckpt_path} ckpts/{tag}.pt --commit-message step-{step}"
     )

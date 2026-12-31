@@ -254,7 +254,9 @@ class TrainConfig:
     cloud_sync_cmd: str | None = None
     seed: int = 42
     compile_model: bool = False
+    compile_teacher: bool = False
     grad_checkpointing: bool = False
+    lm_head_chunk_size: int | None = 1024
     anneal_manifest: str | None = None
     anneal_start_step: int | None = None
     anneal_seq_len: int | None = None
@@ -287,7 +289,12 @@ class TrainConfig:
                 "eval_every",
                 "seed",
             },
-            opt_int_fields={"anneal_start_step", "anneal_seq_len", "distill_topk"},
+            opt_int_fields={
+                "anneal_start_step",
+                "anneal_seq_len",
+                "distill_topk",
+                "lm_head_chunk_size",
+            },
             float_fields={
                 "muon_lr",
                 "adamw_lr",
@@ -299,7 +306,7 @@ class TrainConfig:
                 "distill_alpha",
                 "distill_temp",
             },
-            bool_fields={"compile_model", "grad_checkpointing"},
+            bool_fields={"compile_model", "compile_teacher", "grad_checkpointing"},
             allowed_fields=set(cls.__dataclass_fields__.keys()),
             cls_name="TrainConfig",
         )

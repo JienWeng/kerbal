@@ -29,8 +29,24 @@ def _apply_rope(x: Tensor, cos: Tensor, sin: Tensor) -> Tensor:
     return torch.cat([y1, y2], dim=-1).to(x.dtype)
 
 
+@torch.library.custom_op("kerbal::doc_positions", mutates_args=())
+def _doc_positions_op(doc_ids: Tensor) -> Tensor:
+    b, t = doc_ids.shape
+    t_idx = torch.arange(t, dtype=torch.long, device=doc_ids.device).unsqueeze(0).expand(b, t)
+    is_start = F.pad(doc_ids[:, 1:] != doc_ids[:, :-1], (1, 0), value=True)
+    doc_start = torch.where(is_start, t_idx, torch.zeros_like(t_idx)).cummax(dim=-1).values
+    return t_idx - doc_start
+
+
+@_doc_positions_op.register_fake
+def _doc_positions_fake(doc_ids: Tensor) -> Tensor:
+    return torch.empty_like(doc_ids, dtype=torch.long)
+
+
 def _doc_positions(doc_ids: Tensor) -> Tensor:
     """Compute per-document 0-indexed token positions of shape ``[B, T]``."""
+    if torch.compiler.is_compiling() and doc_ids.is_cuda:
+        return _doc_positions_op(doc_ids)
     b, t = doc_ids.shape
     t_idx = torch.arange(t, dtype=torch.long, device=doc_ids.device).unsqueeze(0).expand(b, t)
     is_start = F.pad(doc_ids[:, 1:] != doc_ids[:, :-1], (1, 0), value=True)
