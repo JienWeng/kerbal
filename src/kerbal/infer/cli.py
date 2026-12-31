@@ -1,4 +1,4 @@
-"""Unified Kerbal CLI: chat, serve, bench, export, prepare-data, train, sft, eval, autoresearch."""
+"""Unified Kerbal CLI: run, chat, serve, bench, export, prepare-data, train, sft, eval, autoresearch."""
 
 from __future__ import annotations
 
@@ -126,6 +126,7 @@ def build_parser() -> argparse.ArgumentParser:
         description="Kerbal 1.58-bit Hybrid DeltaNet + GQA LLM toolkit.",
     )
     sub = parser.add_subparsers(dest="command", required=True)
+    sub.add_parser("run", add_help=False, help="Run a Kerbal GGUF model via llama.cpp (local or HF).")
     sub.add_parser("chat", add_help=False, help="Interactive chat REPL.")
     sub.add_parser("serve", add_help=False, help="Local OpenAI + Ollama-compatible HTTP server.")
     sub.add_parser("bench", add_help=False, help="Benchmark .bitbin vs BF16 throughput & energy.")
@@ -146,6 +147,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     cmd, rest = raw_argv[0], raw_argv[1:]
+    if cmd == "run":
+        from kerbal.infer.runner import main as sub_main
+
+        return sub_main(rest)
     if cmd == "chat":
         return _cmd_chat(rest)
     if cmd == "serve":
