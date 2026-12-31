@@ -139,7 +139,6 @@ class ModelConfig:
     use_bitlinear: bool = True
     bitlinear_group_size: int | None = 128
     relu2_l1_weight: float = 1e-5
-    eos_token_id: int | None = None
 
     def __post_init__(self) -> None:
         if self.vocab_size <= 0:

@@ -130,6 +130,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("serve", add_help=False, help="Local OpenAI + Ollama-compatible HTTP server.")
     sub.add_parser("bench", add_help=False, help="Benchmark .bitbin vs BF16 throughput & energy.")
     sub.add_parser("export", add_help=False, help="Export checkpoint to verified .bitbin.")
+    sub.add_parser("export-gguf", add_help=False, help="Export checkpoint to GGUF v3 (TQ1_0/TQ2_0).")
     sub.add_parser("prepare-data", add_help=False, help="Build uint16 .bin shards and manifest.")
     sub.add_parser("train", add_help=False, help="Run Muon+AdamW WSD QAT pre-training.")
     sub.add_parser("sft", add_help=False, help="Run assistant-masked chat/code SFT.")
@@ -165,6 +166,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         return sub_main(rest)
     if cmd == "export":
         from kerbal.infer.exporter import main as sub_main
+
+        return sub_main(rest)
+    if cmd == "export-gguf":
+        from kerbal.export.gguf import main as sub_main
 
         return sub_main(rest)
     if cmd == "bench":
