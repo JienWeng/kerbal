@@ -5,9 +5,14 @@ Supports the locked Code-heavy data mix by default:
 - ``fineweb_edu``: 35% (``HuggingFaceFW/fineweb-edu`` / ``sample-10BT``)
 - ``finemath``: 15% (``HuggingFaceTB/finemath`` / ``finemath-4plus``)
 
-Produces compact little-endian ``uint16`` ``.bin`` shards paired with a
-SHA-256-verified ``manifest.json``. Includes a deterministic ``--synthetic``
-mode for fast offline testing without downloading Hugging Face datasets.
+Also includes ``anneal``, 6-source ``mini_diverse``, and 4-source ``mini_anneal``
+presets with modular ``--chunk-index`` progression, plus automatic ``uint32``
+shard support for large-vocabulary tokenizers (e.g. ``Qwen/Qwen3-4B-Base``).
+
+Produces compact little-endian ``uint16`` or ``uint32`` ``.bin`` shards paired
+with a SHA-256-verified ``manifest.json``. Includes a deterministic
+``--synthetic`` mode for fast offline testing without downloading Hugging Face
+datasets.
 """
 
 from __future__ import annotations
@@ -26,6 +31,57 @@ import numpy as np
 FORMAT_VERSION = 1
 SHARD_DTYPE = "uint16"
 MAX_UINT16 = 65535
+MAX_UINT32 = 4294967295
+SUPPORTED_SHARD_DTYPES: tuple[str, ...] = ("uint16", "uint32")
+DEFAULT_SHARD_SIZE = 50_000_000
+MULTI_B_SHARD_SIZE = 100_000_000
+MULTI_B_TOKEN_THRESHOLD = 1_000_000_000
+CHUNK_SEED_STRIDE = 1_000_003
+
+
+def shard_dtype_info(dtype: str) -> tuple[str, int, int]:
+    """Return ``(numpy_dtype, bytes_per_token, max_token_id)`` for ``dtype``."""
+    norm = str(dtype).strip().lower()
+    if norm == "uint16":
+        return "<u2", 2, MAX_UINT16
+    if norm == "uint32":
+        return "<u4", 4, MAX_UINT32
+    raise ValueError(
+        f"Unsupported shard dtype {dtype!r}; expected one of {SUPPORTED_SHARD_DTYPES}."
+    )
+
+
+def resolve_shard_dtype(vocab_size: int, dtype: str | None = None) -> str:
+    """Resolve shard dtype, auto-selecting ``uint32`` when ``vocab_size > 65535``."""
+    if vocab_size <= 0:
+        raise ValueError(f"vocab_size must be positive, got {vocab_size}")
+    if dtype is None or str(dtype).strip().lower() == "auto":
+        resolved = "uint32" if vocab_size > MAX_UINT16 else "uint16"
+    else:
+        resolved = str(dtype).strip().lower()
+        shard_dtype_info(resolved)
+    _, _, max_val = shard_dtype_info(resolved)
+    if vocab_size - 1 > max_val:
+        raise ValueError(
+            f"Tokenizer vocab_size={vocab_size} exceeds {resolved} capacity ({max_val + 1})."
+        )
+    return resolved
+
+
+def default_shard_size(max_tokens: int, shard_size: int | None = None) -> int:
+    """Return explicit ``shard_size`` or default (100M for >=1B packs, else 50M)."""
+    if shard_size is not None:
+        return int(shard_size)
+    if int(max_tokens) >= MULTI_B_TOKEN_THRESHOLD:
+        return MULTI_B_SHARD_SIZE
+    return DEFAULT_SHARD_SIZE
+
+
+def effective_chunk_seed(seed: int, chunk_index: int = 0) -> int:
+    """Derive a deterministic non-overlapping seed for modular chunk ``chunk_index``."""
+    if chunk_index < 0:
+        raise ValueError(f"chunk_index must be >= 0, got {chunk_index}")
+    return int(seed) + int(chunk_index) * CHUNK_SEED_STRIDE
 
 DEFAULT_DATA_MIX: dict[str, float] = {
     "starcoder2": 0.50,
@@ -81,15 +137,99 @@ ANNEAL_DATA_SOURCES: dict[str, dict[str, Any]] = {
     },
 }
 
+MINI_DIVERSE_DATA_MIX: dict[str, float] = {
+    "opc_code": 0.30,
+    "fineweb_edu": 0.25,
+    "dclm": 0.15,
+    "cosmopedia_v2": 0.15,
+    "finemath": 0.10,
+    "wikipedia": 0.05,
+}
+
+MINI_DIVERSE_DATA_SOURCES: dict[str, dict[str, Any]] = {
+    "opc_code": {
+        "path": "OpenCoder-LLM/opc-fineweb-code-corpus",
+        "name": None,
+        "split": "train",
+        "text_field": "text",
+    },
+    "fineweb_edu": {
+        "path": "HuggingFaceFW/fineweb-edu",
+        "name": "sample-100BT",
+        "split": "train",
+        "text_field": "text",
+    },
+    "dclm": {
+        "path": "mlfoundations/dclm-baseline-1.0",
+        "name": None,
+        "split": "train",
+        "text_field": "text",
+    },
+    "cosmopedia_v2": {
+        "path": "HuggingFaceTB/smollm-corpus",
+        "name": "cosmopedia-v2",
+        "split": "train",
+        "text_field": "text",
+    },
+    "finemath": {
+        "path": "HuggingFaceTB/finemath",
+        "name": "finemath-4plus",
+        "split": "train",
+        "text_field": "text",
+    },
+    "wikipedia": {
+        "path": "wikimedia/wikipedia",
+        "name": "20231101.en",
+        "split": "train",
+        "text_field": "text",
+    },
+}
+
+MINI_ANNEAL_DATA_MIX: dict[str, float] = {
+    "cosmopedia_v2": 0.40,
+    "opc_code": 0.25,
+    "finemath": 0.20,
+    "wikipedia": 0.15,
+}
+
+MINI_ANNEAL_DATA_SOURCES: dict[str, dict[str, Any]] = {
+    "cosmopedia_v2": {
+        "path": "HuggingFaceTB/smollm-corpus",
+        "name": "cosmopedia-v2",
+        "split": "train",
+        "text_field": "text",
+    },
+    "opc_code": {
+        "path": "OpenCoder-LLM/opc-fineweb-code-corpus",
+        "name": None,
+        "split": "train",
+        "text_field": "text",
+    },
+    "finemath": {
+        "path": "HuggingFaceTB/finemath",
+        "name": "finemath-4plus",
+        "split": "train",
+        "text_field": "text",
+    },
+    "wikipedia": {
+        "path": "wikimedia/wikipedia",
+        "name": "20231101.en",
+        "split": "train",
+        "text_field": "text",
+    },
+}
+
 DATA_PRESETS: dict[str, tuple[dict[str, float], dict[str, dict[str, Any]]]] = {
     "default": (DEFAULT_DATA_MIX, DEFAULT_HF_SOURCES),
     "anneal": (ANNEAL_DATA_MIX, ANNEAL_DATA_SOURCES),
+    "mini_diverse": (MINI_DIVERSE_DATA_MIX, MINI_DIVERSE_DATA_SOURCES),
+    "mini_anneal": (MINI_ANNEAL_DATA_MIX, MINI_ANNEAL_DATA_SOURCES),
 }
 
 
 @dataclass(frozen=True)
 class ShardMetadata:
-    """Metadata for a single ``uint16`` ``.bin`` shard file."""
+    """Metadata for a single ``uint16`` or ``uint32`` ``.bin`` shard file."""
 
     filename: str
     split: str
@@ -114,6 +254,7 @@ class ShardManifest:
     train_tokens: int
     val_tokens: int
     shards: list[ShardMetadata]
+    chunk_index: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -122,6 +263,7 @@ class ShardManifest:
             "vocab_size": self.vocab_size,
             "eos_id": self.eos_id,
             "seed": self.seed,
+            "chunk_index": self.chunk_index,
             "target_mix": dict(self.target_mix),
             "actual_mix": dict(self.actual_mix),
             "source_token_counts": dict(self.source_token_counts),
@@ -133,6 +275,8 @@ class ShardManifest:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> ShardManifest:
+        dtype = str(data.get("dtype", SHARD_DTYPE))
+        shard_dtype_info(dtype)
         shards = [
             ShardMetadata(
                 filename=str(s["filename"]),
@@ -145,10 +289,11 @@ class ShardManifest:
         ]
         return cls(
             format_version=int(data["format_version"]),
-            dtype=str(data["dtype"]),
+            dtype=dtype,
             vocab_size=int(data["vocab_size"]),
             eos_id=int(data["eos_id"]),
             seed=int(data["seed"]),
+            chunk_index=int(data.get("chunk_index", 0)),
             target_mix={str(k): float(v) for k, v in data["target_mix"].items()},
             actual_mix={str(k): float(v) for k, v in data["actual_mix"].items()},
             source_token_counts={
@@ -185,17 +330,19 @@ class FallbackTokenizer:
     into token IDs in ``[3, vocab_size - 1]``.
     """
 
-    def __init__(self, vocab_size: int = 32000) -> None:
+    def __init__(self, vocab_size: int = 32000, *, eos_id: int = 2) -> None:
         if vocab_size < 260:
             raise ValueError(f"vocab_size must be >= 260, got {vocab_size}")
+        if not (0 <= eos_id < vocab_size):
+            raise ValueError(f"eos_id={eos_id} must be in [0, {vocab_size})")
         self.vocab_size = int(vocab_size)
         self.pad_id = 0
         self.bos_id = 1
-        self.eos_id = 2
+        self.eos_id = int(eos_id)
         self._special_tokens: dict[str, int] = {
             "<|pad|>": 0,
             "<|bos|>": 1,
-            "<|eos|>": 2,
+            "<|eos|>": self.eos_id,
             "<|system|>": 3,
             "<|user|>": 4,
             "<|assistant|>": 5,
@@ -263,33 +410,138 @@ class FallbackTokenizer:
     def save(self, path: str | Path) -> Path:
         out_path = Path(path)
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(json.dumps({"type": "fallback", "vocab_size": self.vocab_size}, indent=2))
+        out_path.write_text(
+            json.dumps(
+                {"type": "fallback", "vocab_size": self.vocab_size, "eos_id": self.eos_id},
+                indent=2,
+            )
+        )
         return out_path
 
     @classmethod
     def load(cls, path: str | Path) -> FallbackTokenizer:
         data = json.loads(Path(path).read_text())
-        return cls(vocab_size=int(data.get("vocab_size", 32000)))
+        return cls(
+            vocab_size=int(data.get("vocab_size", 32000)),
+            eos_id=int(data.get("eos_id", 2)),
+        )
+
+
+class HFTokenizerAdapter:
+    """Thin adapter around ``transformers.PreTrainedTokenizerBase`` for Kerbal pipelines.
+
+    Dynamically reads ``eos_token_id`` (e.g. ``151643`` for ``Qwen/Qwen3-4B-Base``)
+    and ``vocab_size`` without ever hardcoding special token IDs.
+    """
+
+    def __init__(self, hf_tokenizer: Any) -> None:
+        self._tok = hf_tokenizer
+        raw_eos = getattr(hf_tokenizer, "eos_token_id", None)
+        if raw_eos is None:
+            raise ValueError(
+                "Hugging Face tokenizer does not define `eos_token_id`; "
+                "cannot pack shards without a valid EOS token ID."
+            )
+        self.eos_id = int(raw_eos)
+        raw_bos = getattr(hf_tokenizer, "bos_token_id", None)
+        self.bos_id = int(raw_bos) if raw_bos is not None else self.eos_id
+        raw_pad = getattr(hf_tokenizer, "pad_token_id", None)
+        self.pad_id = int(raw_pad) if raw_pad is not None else self.eos_id
+
+        base_vocab = int(getattr(hf_tokenizer, "vocab_size", 0) or 0)
+        try:
+            total_vocab = len(hf_tokenizer)
+        except Exception:
+            total_vocab = base_vocab
+        self.vocab_size = max(base_vocab, total_vocab, self.eos_id + 1)
+
+    def token_to_id(self, token: str) -> int | None:
+        converter = getattr(self._tok, "convert_tokens_to_ids", None)
+        if converter is None:
+            return None
+        tid = converter(token)
+        if tid is None:
+            return None
+        unk_id = getattr(self._tok, "unk_token_id", None)
+        unk_tok = getattr(self._tok, "unk_token", None)
+        if unk_id is not None and int(tid) == int(unk_id) and token != unk_tok:
+            return None
+        return int(tid)
+
+    def encode(self, text: str) -> list[int]:
+        if not text:
+            return []
+        try:
+            ids = self._tok.encode(text, add_special_tokens=False)
+        except TypeError:
+            ids = self._tok.encode(text)
+        return [int(t) for t in ids]
+
+    def decode(self, ids: Iterable[int]) -> str:
+        id_list = [int(t) for t in ids]
+        try:
+            return str(self._tok.decode(id_list, skip_special_tokens=False))
+        except TypeError:
+            return str(self._tok.decode(id_list))
+
+
+def _load_hf_tokenizer(name_or_path: str) -> HFTokenizerAdapter:
+    try:
+        from transformers import AutoTokenizer  # type: ignore[import-not-found]
+    except ImportError as exc:
+        raise ImportError(
+            f"Loading Hugging Face tokenizer {name_or_path!r} requires the 'transformers' "
+            "package. Install it or provide a local tokenizer.json path."
+        ) from exc
+    hf_tok = AutoTokenizer.from_pretrained(name_or_path)
+    return HFTokenizerAdapter(hf_tok)
 
 
 def load_tokenizer(path: str | Path | None = None, *, vocab_size: int = 32000) -> Any:
-    """Load ``KerbalTokenizer`` when available and ``path`` is given, else ``FallbackTokenizer``."""
+    """Load a local ``KerbalTokenizer``, HF pretrained tokenizer, or ``FallbackTokenizer``.
+
+    Resolution order when ``path`` is provided:
+    1. Existing local file: ``KerbalTokenizer.load`` -> ``FallbackTokenizer.load``.
+    2. Existing local directory: ``transformers.AutoTokenizer.from_pretrained`` ->
+       ``KerbalTokenizer.load(<dir>/tokenizer.json)``.
+    3. Non-existent local path (e.g. HF Hub repo ID like ``Qwen/Qwen3-4B-Base``):
+       ``transformers.AutoTokenizer.from_pretrained``.
+    """
     if path is None:
         return FallbackTokenizer(vocab_size=vocab_size)
+    path_str = str(path)
     p = Path(path)
-    try:
-        from kerbal.tokenizer.bpe32k import KerbalTokenizer  # type: ignore[import-not-found]
 
-        return KerbalTokenizer.load(str(p))
-    except Exception:
-        if p.exists():
+    if p.is_file():
+        try:
+            from kerbal.tokenizer.bpe32k import KerbalTokenizer  # type: ignore[import-not-found]
+
+            return KerbalTokenizer.load(str(p))
+        except Exception:
             try:
                 return FallbackTokenizer.load(p)
             except Exception as exc:
                 raise RuntimeError(
                     f"Could not load tokenizer from {p}: KerbalTokenizer unavailable and fallback load failed."
                 ) from exc
-        raise
+
+    if p.is_dir():
+        try:
+            return _load_hf_tokenizer(str(p))
+        except Exception as hf_exc:
+            tok_json = p / "tokenizer.json"
+            if tok_json.is_file():
+                try:
+                    from kerbal.tokenizer.bpe32k import KerbalTokenizer  # type: ignore[import-not-found]
+
+                    return KerbalTokenizer.load(str(tok_json))
+                except Exception:
+                    pass
+            raise RuntimeError(
+                f"Could not load tokenizer from directory {p}: {hf_exc}"
+            ) from hf_exc
+
+    return _load_hf_tokenizer(path_str)
 
 
 def parse_mix_spec(mix: str | Mapping[str, float]) -> dict[str, float]:
@@ -342,6 +594,8 @@ def hf_source_iterators(
     source_specs: Mapping[str, Mapping[str, Any]] | None = None,
     *,
     seed: int = 42,
+    chunk_index: int = 0,
+    skip_docs_per_chunk: int = 0,
 ) -> dict[str, Iterator[str]]:
     """Create streaming Hugging Face dataset text iterators for each source in ``mix``."""
     try:
@@ -352,7 +606,16 @@ def hf_source_iterators(
             "Install it or pass --synthetic for offline shard generation."
         ) from exc
 
-    specs = {**DEFAULT_HF_SOURCES, **ANNEAL_DATA_SOURCES}
+    if skip_docs_per_chunk < 0:
+        raise ValueError(f"skip_docs_per_chunk must be >= 0, got {skip_docs_per_chunk}")
+    eff_seed = effective_chunk_seed(seed, chunk_index)
+
+    specs = {
+        **MINI_DIVERSE_DATA_SOURCES,
+        **MINI_ANNEAL_DATA_SOURCES,
+        **ANNEAL_DATA_SOURCES,
+        **DEFAULT_HF_SOURCES,
+    }
     if source_specs:
         for k, v in source_specs.items():
             specs[k] = dict(v)
@@ -369,7 +632,9 @@ def hf_source_iterators(
             streaming=True,
         )
         if hasattr(ds, "shuffle"):
-            ds = ds.shuffle(seed=seed + idx * 997, buffer_size=1024)
+            ds = ds.shuffle(seed=eff_seed + idx * 997, buffer_size=1024)
+        if chunk_index > 0 and skip_docs_per_chunk > 0 and hasattr(ds, "skip"):
+            ds = ds.skip(chunk_index * skip_docs_per_chunk)
         text_field = str(spec.get("text_field", "text"))
 
         def _gen(stream: Iterable[Mapping[str, Any]], field: str) -> Iterator[str]:
@@ -389,12 +654,16 @@ def synthetic_source_iterators(
     *,
     seed: int = 42,
     num_docs_per_source: int = 500,
+    chunk_index: int = 0,
 ) -> dict[str, Iterator[str]]:
     """Generate deterministic offline synthetic documents for each mix source."""
-    rng = np.random.default_rng(seed)
+    eff_seed = effective_chunk_seed(seed, chunk_index)
+    doc_offset = int(chunk_index) * int(num_docs_per_source)
+    rng = np.random.default_rng(eff_seed)
 
     def _code_docs(count: int) -> Iterator[str]:
-        for i in range(count):
+        for j in range(count):
+            i = doc_offset + j
             n = int(rng.integers(2, 16))
             yield (
                 f"def kernel_{i}(x: list[float], scale: float = 0.{n}) -> list[float]:\n"
@@ -416,7 +685,8 @@ def synthetic_source_iterators(
             "numerical stability",
             "cache coherence",
         ]
-        for i in range(count):
+        for j in range(count):
+            i = doc_offset + j
             topic = topics[int(rng.integers(0, len(topics)))]
             yield (
                 f"Article {i}: Understanding {topic} in modern language models. "
@@ -426,7 +696,8 @@ def synthetic_source_iterators(
             )
 
     def _math_docs(count: int) -> Iterator[str]:
-        for i in range(count):
+        for j in range(count):
+            i = doc_offset + j
             a = int(rng.integers(2, 20))
             b = int(rng.integers(1, 15))
             c = a * a + b
@@ -437,7 +708,8 @@ def synthetic_source_iterators(
             )
 
     def _generic_docs(label: str, count: int) -> Iterator[str]:
-        for i in range(count):
+        for j in range(count):
+            i = doc_offset + j
             val = int(rng.integers(100, 9999))
             yield f"Source {label} document {i} payload token sequence {val} end.\n"
 
@@ -459,8 +731,11 @@ def _write_shard_atomic(
     filename: str,
     split: str,
     tokens: np.ndarray,
+    *,
+    dtype: str = SHARD_DTYPE,
 ) -> ShardMetadata:
-    arr = np.asarray(tokens, dtype="<u2")
+    np_dtype, _, _ = shard_dtype_info(dtype)
+    arr = np.asarray(tokens, dtype=np_dtype)
     raw = arr.tobytes()
     digest = hashlib.sha256(raw).hexdigest()
     target = output_dir / filename
@@ -496,18 +771,23 @@ def build_shards(
     *,
     mix: str | Mapping[str, float] = DEFAULT_DATA_MIX,
     max_tokens: int,
-    shard_size: int = 50_000_000,
+    shard_size: int | None = None,
     val_ratio: float = 0.01,
     seed: int = 42,
+    chunk_index: int = 0,
+    dtype: str | None = None,
     append_eos: bool = True,
 ) -> ShardManifest:
-    """Tokenize streaming sources into ``uint16`` ``.bin`` shards and ``manifest.json``."""
+    """Tokenize streaming sources into ``uint16``/``uint32`` ``.bin`` shards and ``manifest.json``."""
     if max_tokens <= 0:
         raise ValueError(f"max_tokens must be positive, got {max_tokens}")
-    if shard_size <= 0:
-        raise ValueError(f"shard_size must be positive, got {shard_size}")
+    resolved_shard_size = default_shard_size(max_tokens, shard_size)
+    if resolved_shard_size <= 0:
+        raise ValueError(f"shard_size must be positive, got {resolved_shard_size}")
     if not (0.0 <= val_ratio < 1.0):
         raise ValueError(f"val_ratio must be in [0.0, 1.0), got {val_ratio}")
+
+    eff_seed = effective_chunk_seed(seed, chunk_index)
 
     norm_mix = parse_mix_spec(mix)
     missing = [k for k in norm_mix if k not in sources]
@@ -516,12 +796,10 @@ def build_shards(
 
     vocab_size = int(getattr(tokenizer, "vocab_size", 32000))
     eos_id = int(getattr(tokenizer, "eos_id", 2))
-    if vocab_size - 1 > MAX_UINT16:
-        raise ValueError(
-            f"Tokenizer vocab_size={vocab_size} exceeds uint16 capacity ({MAX_UINT16 + 1})."
-        )
-    if not (0 <= eos_id <= MAX_UINT16):
-        raise ValueError(f"eos_id={eos_id} out of uint16 range.")
+    resolved_dtype = resolve_shard_dtype(vocab_size, dtype)
+    np_dtype, _, max_token_id = shard_dtype_info(resolved_dtype)
+    if not (0 <= eos_id <= max_token_id):
+        raise ValueError(f"eos_id={eos_id} out of {resolved_dtype} range [0, {max_token_id}].")
 
     out_dir = Path(output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -530,8 +808,8 @@ def build_shards(
     active_iters: dict[str, Iterator[str]] = {k: iter(sources[k]) for k in active_names}
     source_counts: dict[str, int] = {k: 0 for k in active_names}
 
-    rng_src = np.random.default_rng(seed)
-    rng_split = np.random.default_rng(seed + 101)
+    rng_src = np.random.default_rng(eff_seed)
+    rng_split = np.random.default_rng(eff_seed + 101)
 
     target_val_tokens = round(max_tokens * val_ratio)
     target_train_tokens = max_tokens - target_val_tokens
@@ -546,9 +824,9 @@ def build_shards(
 
     def _flush_buf(split: str, buf: list[int], force: bool = False) -> None:
         nonlocal train_shard_idx, val_shard_idx
-        while len(buf) >= shard_size or (force and buf):
-            take = min(len(buf), shard_size)
-            chunk = np.asarray(buf[:take], dtype="<u2")
+        while len(buf) >= resolved_shard_size or (force and buf):
+            take = min(len(buf), resolved_shard_size)
+            chunk = np.asarray(buf[:take], dtype=np_dtype)
             del buf[:take]
             if split == "train":
                 fname = f"shard_{train_shard_idx:05d}.bin"
@@ -556,7 +834,9 @@ def build_shards(
             else:
                 fname = f"val_{val_shard_idx:05d}.bin"
                 val_shard_idx += 1
-            shards.append(_write_shard_atomic(out_dir, fname, split, chunk))
+            shards.append(
+                _write_shard_atomic(out_dir, fname, split, chunk, dtype=resolved_dtype)
+            )
 
     while (train_tokens + val_tokens) < max_tokens and active_names:
         total_so_far = train_tokens + val_tokens
@@ -593,9 +873,9 @@ def build_shards(
 
         min_id = min(ids)
         max_id = max(ids)
-        if min_id < 0 or max_id > MAX_UINT16:
+        if min_id < 0 or max_id > max_token_id:
             raise ValueError(
-                f"Token IDs from source {chosen!r} out of uint16 range: [{min_id}, {max_id}]"
+                f"Token IDs from source {chosen!r} out of {resolved_dtype} range: [{min_id}, {max_id}]"
             )
 
         remaining_total = max_tokens - (train_tokens + val_tokens)
@@ -660,10 +940,11 @@ def build_shards(
     }
     manifest = ShardManifest(
         format_version=FORMAT_VERSION,
-        dtype=SHARD_DTYPE,
+        dtype=resolved_dtype,
         vocab_size=vocab_size,
         eos_id=eos_id,
         seed=seed,
+        chunk_index=int(chunk_index),
         target_mix=norm_mix,
         actual_mix=actual_mix,
         source_token_counts=source_counts,
@@ -680,17 +961,21 @@ def build_synthetic_shards(
     output_dir: str | Path,
     *,
     max_tokens: int = 16384,
-    shard_size: int = 4096,
+    shard_size: int | None = 4096,
     val_ratio: float = 0.1,
     mix: str | Mapping[str, float] | None = None,
     tokenizer: Any | None = None,
     seed: int = 42,
+    chunk_index: int = 0,
+    dtype: str | None = None,
 ) -> ShardManifest:
-    """Build deterministic synthetic ``uint16`` shards for offline tests and smoke runs."""
+    """Build deterministic synthetic ``uint16``/``uint32`` shards for offline tests and smoke runs."""
     norm_mix = parse_mix_spec(DEFAULT_DATA_MIX if mix is None else mix)
     tok = FallbackTokenizer() if tokenizer is None else tokenizer
     est_docs = max(200, (max_tokens // 12) + 50)
-    sources = synthetic_source_iterators(norm_mix, seed=seed, num_docs_per_source=est_docs)
+    sources = synthetic_source_iterators(
+        norm_mix, seed=seed, num_docs_per_source=est_docs, chunk_index=chunk_index
+    )
     return build_shards(
         output_dir=output_dir,
         tokenizer=tok,
@@ -700,6 +985,8 @@ def build_synthetic_shards(
         shard_size=shard_size,
         val_ratio=val_ratio,
         seed=seed,
+        chunk_index=chunk_index,
+        dtype=dtype,
         append_eos=True,
     )
 
@@ -713,6 +1000,7 @@ def verify_shard_manifest(manifest_path: str | Path) -> ShardManifest:
         raise FileNotFoundError(f"Shard manifest not found: {path}")
 
     manifest = ShardManifest.load(path)
+    _, itemsize, _ = shard_dtype_info(manifest.dtype)
     base_dir = path.parent
     total_counted = 0
     for shard in manifest.shards:
@@ -720,11 +1008,12 @@ def verify_shard_manifest(manifest_path: str | Path) -> ShardManifest:
         if not shard_path.is_file():
             raise FileNotFoundError(f"Missing shard file: {shard_path}")
         actual_size = shard_path.stat().st_size
-        expected_size = shard.num_tokens * 2
+        expected_size = shard.num_tokens * itemsize
         if actual_size != shard.nbytes or actual_size != expected_size:
             raise ValueError(
                 f"Shard size mismatch for {shard.filename}: got {actual_size} bytes, "
-                f"expected manifest nbytes={shard.nbytes} and num_tokens*2={expected_size}."
+                f"expected manifest nbytes={shard.nbytes} and "
+                f"num_tokens*{itemsize}={expected_size} (dtype={manifest.dtype})."
             )
         actual_sha = _compute_sha256_file(shard_path)
         if actual_sha != shard.sha256:
@@ -745,7 +1034,7 @@ def verify_shard_manifest(manifest_path: str | Path) -> ShardManifest:
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="kerbal-prepare-data",
-        description="Build SHA-256-verified uint16 .bin pre-training shards for Kerbal.",
+        description="Build SHA-256-verified uint16/uint32 .bin pre-training shards for Kerbal.",
     )
     parser.add_argument("--output-dir", type=str, required=True, help="Output shard directory.")
     parser.add_argument(
@@ -753,7 +1042,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=str,
         choices=sorted(DATA_PRESETS.keys()),
         default="default",
-        help="Dataset mix preset ('default' or 'anneal').",
+        help="Dataset mix preset ('default', 'anneal', 'mini_diverse', or 'mini_anneal').",
     )
     parser.add_argument(
         "--mix",
@@ -763,13 +1052,36 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--max-tokens", type=int, default=16384, help="Total tokens to emit.")
     parser.add_argument(
-        "--shard-size", type=int, default=50_000_000, help="Maximum tokens per .bin shard."
+        "--shard-size",
+        "--tokens-per-shard",
+        dest="shard_size",
+        type=int,
+        default=None,
+        help="Maximum tokens per .bin shard (default: 50M, or 100M when --max-tokens >= 1B).",
+    )
+    parser.add_argument(
+        "--dtype",
+        type=str,
+        choices=["auto", "uint16", "uint32"],
+        default="auto",
+        help="Shard token dtype ('auto' selects uint32 when vocab_size > 65535, else uint16).",
+    )
+    parser.add_argument(
+        "--chunk-index",
+        type=int,
+        default=0,
+        help="0-based modular chunk index for deterministic non-overlapping seed/offset progression.",
     )
     parser.add_argument(
         "--val-ratio", type=float, default=0.01, help="Fraction of tokens allocated to val."
     )
     parser.add_argument("--seed", type=int, default=42, help="Random seed.")
-    parser.add_argument("--tokenizer", type=str, default=None, help="Path to tokenizer file.")
+    parser.add_argument(
+        "--tokenizer",
+        type=str,
+        default=None,
+        help="Local tokenizer path or Hugging Face Hub model ID (e.g. 'Qwen/Qwen3-4B-Base').",
+    )
     parser.add_argument("--vocab-size", type=int, default=32000, help="Fallback vocab size.")
     parser.add_argument(
         "--synthetic",
@@ -791,40 +1103,53 @@ def main(argv: list[str] | None = None) -> int:
     if args.verify:
         manifest = verify_shard_manifest(args.output_dir)
         print(
-            f"Verified {len(manifest.shards)} shards "
-            f"({manifest.total_tokens} tokens: train={manifest.train_tokens}, val={manifest.val_tokens})."
+            f"Verified {len(manifest.shards)} shards ({manifest.dtype}, "
+            f"{manifest.total_tokens} tokens: train={manifest.train_tokens}, val={manifest.val_tokens})."
         )
         return 0
 
     preset_mix, preset_sources = DATA_PRESETS[args.preset]
     mix = parse_mix_spec(preset_mix if args.mix is None else args.mix)
     tokenizer = load_tokenizer(args.tokenizer, vocab_size=args.vocab_size)
+    shard_size = default_shard_size(args.max_tokens, args.shard_size)
+    dtype = None if args.dtype == "auto" else args.dtype
+
     if args.synthetic:
         manifest = build_synthetic_shards(
             output_dir=args.output_dir,
             max_tokens=args.max_tokens,
-            shard_size=args.shard_size,
+            shard_size=shard_size,
             val_ratio=args.val_ratio,
             mix=mix,
             tokenizer=tokenizer,
             seed=args.seed,
+            chunk_index=args.chunk_index,
+            dtype=dtype,
         )
     else:
-        sources = hf_source_iterators(mix, source_specs=preset_sources, seed=args.seed)
+        sources = hf_source_iterators(
+            mix,
+            source_specs=preset_sources,
+            seed=args.seed,
+            chunk_index=args.chunk_index,
+        )
         manifest = build_shards(
             output_dir=args.output_dir,
             tokenizer=tokenizer,
             sources=sources,
             mix=mix,
             max_tokens=args.max_tokens,
-            shard_size=args.shard_size,
+            shard_size=shard_size,
             val_ratio=args.val_ratio,
             seed=args.seed,
+            chunk_index=args.chunk_index,
+            dtype=dtype,
         )
 
     print(
         f"Built {len(manifest.shards)} shards in {args.output_dir} "
-        f"(total={manifest.total_tokens}, train={manifest.train_tokens}, val={manifest.val_tokens})."
+        f"(dtype={manifest.dtype}, chunk_index={manifest.chunk_index}, "
+        f"total={manifest.total_tokens}, train={manifest.train_tokens}, val={manifest.val_tokens})."
     )
     return 0
 
