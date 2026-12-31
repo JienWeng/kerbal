@@ -123,6 +123,7 @@ class ModelConfig:
 
     name: str = "nano-150m"
     vocab_size: int = 32768
+    eos_token_id: int | None = None
     d_model: int = 768
     n_layers: int = 12
     n_heads: int = 12
@@ -142,6 +143,10 @@ class ModelConfig:
     def __post_init__(self) -> None:
         if self.vocab_size <= 0:
             raise ValueError(f"vocab_size must be positive, got {self.vocab_size}")
+        if self.eos_token_id is not None and not (0 <= self.eos_token_id < self.vocab_size):
+            raise ValueError(
+                f"eos_token_id must be in [0, {self.vocab_size}), got {self.eos_token_id}"
+            )
         if self.n_layers <= 0:
             raise ValueError(f"n_layers must be positive, got {self.n_layers}")
         if self.n_heads <= 0 or self.n_kv_heads <= 0 or self.head_dim <= 0:
@@ -201,7 +206,7 @@ class ModelConfig:
                 "ffn_hidden",
                 "max_seq_len",
             },
-            opt_int_fields={"bitlinear_group_size"},
+            opt_int_fields={"bitlinear_group_size", "eos_token_id"},
             float_fields={"rope_theta", "rms_norm_eps", "relu2_l1_weight"},
             bool_fields={"tie_word_embeddings", "use_bitlinear"},
             allowed_fields=set(cls.__dataclass_fields__.keys()),
@@ -242,11 +247,13 @@ class TrainConfig:
     eval_every: int = 250
     out_dir: str = "out"
     drive_sync_dir: str | None = None
+    cloud_sync_cmd: str | None = None
     seed: int = 42
     compile_model: bool = False
     grad_checkpointing: bool = False
     anneal_manifest: str | None = None
     anneal_start_step: int | None = None
+    anneal_seq_len: int | None = None
     teacher_checkpoint: str | None = None
     teacher_model: str | None = None
     distill_alpha: float = 0.5
@@ -276,7 +283,7 @@ class TrainConfig:
                 "eval_every",
                 "seed",
             },
-            opt_int_fields={"anneal_start_step", "distill_topk"},
+            opt_int_fields={"anneal_start_step", "anneal_seq_len", "distill_topk"},
             float_fields={
                 "muon_lr",
                 "adamw_lr",

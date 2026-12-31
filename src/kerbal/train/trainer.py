@@ -5,9 +5,11 @@ from __future__ import annotations
 import argparse
 import contextlib
 import json
+import logging
 import math
 import os
 import random
+import subprocess
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -28,6 +30,8 @@ from kerbal.train.xla_utils import (
     state_dict_to_cpu,
     xla_sync,
 )
+
+logger = logging.getLogger(__name__)
 
 
 def _quantize_ternary_absmean_local(w: Tensor, eps: float = 1e-5) -> Tensor:
@@ -209,8 +213,10 @@ class PretrainConfig:
     cu_per_hour: float = 1.96
     colab_unassign_on_exit: bool = False
     drive_sync_dir: str | None = None
+    cloud_sync_cmd: str | None = None
     anneal_manifest: str | None = None
     anneal_start_step: int | None = None
+    anneal_seq_len: int | None = None
     teacher_checkpoint: str | None = None
     teacher_model: str | None = None
     distill_alpha: float = 0.5
@@ -513,6 +519,10 @@ class KerbalTrainer:
             raise ValueError(
                 f"anneal_start_step must be non-negative or None, got {config.anneal_start_step}"
             )
+        if config.anneal_seq_len is not None and config.anneal_seq_len <= 0:
+            raise ValueError(
+                f"anneal_seq_len must be positive or None, got {config.anneal_seq_len}"
+            )
 
         self.config = config
         self.device = resolve_device(config.device)
@@ -533,18 +543,54 @@ class KerbalTrainer:
         self.val_loader = val_loader
         self.model_config_dict = model_config_dict or {}
 
+        base_batch_size = int(getattr(train_loader, "batch_size", config.batch_size))
+        base_seq_len = int(getattr(train_loader, "seq_len", config.seq_len))
+        base_grad_accum = int(config.grad_accum_steps)
+        orig_tokens_per_step = base_batch_size * base_seq_len * base_grad_accum
+
+        eff_anneal_seq_len = (
+            int(config.anneal_seq_len) if config.anneal_seq_len is not None else base_seq_len
+        )
+        if eff_anneal_seq_len > base_seq_len:
+            scale = float(eff_anneal_seq_len) / float(base_seq_len)
+            anneal_batch_size = max(1, round(base_batch_size / scale))
+            anneal_grad_accum = max(
+                1,
+                round(orig_tokens_per_step / float(anneal_batch_size * eff_anneal_seq_len)),
+            )
+        else:
+            anneal_batch_size = base_batch_size
+            anneal_grad_accum = base_grad_accum
+
         if anneal_loader is not None:
             self.anneal_loader: Any | None = anneal_loader
+            loader_anneal_seq = int(getattr(anneal_loader, "seq_len", eff_anneal_seq_len))
+            loader_anneal_bs = int(getattr(anneal_loader, "batch_size", anneal_batch_size))
+            if loader_anneal_seq != base_seq_len or loader_anneal_bs != base_batch_size:
+                self.anneal_grad_accum_steps = max(
+                    1,
+                    round(orig_tokens_per_step / float(loader_anneal_bs * loader_anneal_seq)),
+                )
+            else:
+                self.anneal_grad_accum_steps = base_grad_accum
+            self.anneal_batch_size = loader_anneal_bs
+            self.anneal_seq_len = loader_anneal_seq
         elif config.anneal_manifest is not None:
             self.anneal_loader = ShardDataLoader(
                 config.anneal_manifest,
                 split="train",
-                batch_size=int(getattr(train_loader, "batch_size", config.batch_size)),
-                seq_len=int(getattr(train_loader, "seq_len", config.seq_len)),
+                batch_size=anneal_batch_size,
+                seq_len=eff_anneal_seq_len,
                 seed=int(getattr(train_loader, "seed", config.seed)),
             )
+            self.anneal_batch_size = anneal_batch_size
+            self.anneal_seq_len = eff_anneal_seq_len
+            self.anneal_grad_accum_steps = anneal_grad_accum
         else:
             self.anneal_loader = None
+            self.anneal_batch_size = anneal_batch_size
+            self.anneal_seq_len = eff_anneal_seq_len
+            self.anneal_grad_accum_steps = anneal_grad_accum
 
         self.teacher_model: nn.Module | None = None
         if teacher_model is not None:
@@ -633,6 +679,8 @@ class KerbalTrainer:
         self.last_train_loss: float | None = None
         self.last_sparsity: float | None = None
         self.vitals = LiveVitals(self.model, device=self.device)
+        self._cloud_sync_proc: subprocess.Popen[Any] | None = None
+        self._cloud_sync_cmd_active: str | None = None
 
         b_cfg = budget_config or BudgetConfig(
             max_steps=config.max_steps if config.max_steps is not None else config.total_steps,
@@ -642,8 +690,15 @@ class KerbalTrainer:
             colab_unassign_on_exit=config.colab_unassign_on_exit,
             drive_sync_dir=config.drive_sync_dir,
         )
+
+        def _on_budget_stop_save(reason: str) -> Path:
+            self.wait_for_cloud_sync()
+            saved = self.save_checkpoint(f"stop_step_{self.step}", reason=reason)
+            self.wait_for_cloud_sync()
+            return saved
+
         guard_kwargs: dict[str, Any] = {
-            "on_save_checkpoint": lambda reason: self.save_checkpoint(f"stop_step_{self.step}", reason=reason),
+            "on_save_checkpoint": _on_budget_stop_save,
         }
         if clock is not None:
             guard_kwargs["clock"] = clock
@@ -735,7 +790,123 @@ class KerbalTrainer:
         latest = _atomic_torch_save(payload, ckpt_dir / "latest.pt")
         if self.config.drive_sync_dir:
             sync_to_drive(latest, self.config.drive_sync_dir)
+        if self.config.cloud_sync_cmd:
+            self._trigger_cloud_sync(saved, tag=tag, step=self.step)
         return saved
+
+    def _trigger_cloud_sync(self, ckpt_path: Path, *, tag: str, step: int) -> bool:
+        """Launch ``cloud_sync_cmd`` asynchronously; at most one sync runs at a time."""
+        template = self.config.cloud_sync_cmd
+        if not template:
+            return False
+
+        if self._cloud_sync_proc is not None:
+            rc = self._cloud_sync_proc.poll()
+            if rc is None:
+                logger.warning(
+                    "Previous cloud sync process (pid=%s) still running; skipping overlapping sync for tag=%s step=%d.",
+                    self._cloud_sync_proc.pid,
+                    tag,
+                    step,
+                )
+                return False
+            if rc != 0:
+                logger.warning(
+                    "Previous cloud sync command exited with status %d: %s",
+                    rc,
+                    self._cloud_sync_cmd_active,
+                )
+            self._cloud_sync_proc = None
+            self._cloud_sync_cmd_active = None
+
+        cmd = (
+            template.replace("{ckpt_path}", str(ckpt_path))
+            .replace("{tag}", str(tag))
+            .replace("{step}", str(int(step)))
+        )
+
+        try:
+            self._cloud_sync_proc = subprocess.Popen(cmd, shell=True)
+            self._cloud_sync_cmd_active = cmd
+            return True
+        except Exception as exc:
+            logger.warning("Failed to launch cloud_sync_cmd %r: %s", cmd, exc)
+            self._cloud_sync_proc = None
+            self._cloud_sync_cmd_active = None
+            return False
+
+    def wait_for_cloud_sync(self, timeout: float | None = None) -> int | None:
+        """Wait cleanly for any in-flight cloud sync process without raising."""
+        proc = self._cloud_sync_proc
+        if proc is None:
+            return None
+        try:
+            rc = proc.wait(timeout=timeout)
+            if rc != 0:
+                logger.warning(
+                    "Cloud sync command exited with status %d: %s",
+                    rc,
+                    self._cloud_sync_cmd_active,
+                )
+            return rc
+        except Exception as exc:
+            logger.warning(
+                "Error waiting for cloud sync command %r: %s",
+                self._cloud_sync_cmd_active,
+                exc,
+            )
+            return None
+        finally:
+            if proc.poll() is not None:
+                self._cloud_sync_proc = None
+                self._cloud_sync_cmd_active = None
+
+    def _try_load_dataloader_state(
+        self,
+        loader: Any,
+        saved_state: dict[str, Any],
+        name: str,
+    ) -> bool:
+        if not hasattr(loader, "load_state_dict"):
+            return False
+        cur_seq_len = getattr(loader, "seq_len", None)
+        cur_batch_size = getattr(loader, "batch_size", None)
+        saved_seq_len = saved_state.get("seq_len")
+        saved_batch_size = saved_state.get("batch_size")
+        if (
+            cur_seq_len is not None
+            and saved_seq_len is not None
+            and int(saved_seq_len) != int(cur_seq_len)
+        ):
+            logger.warning(
+                "Skipping %s state on checkpoint resume: saved seq_len=%s != current seq_len=%s.",
+                name,
+                saved_seq_len,
+                cur_seq_len,
+            )
+            return False
+        if (
+            cur_batch_size is not None
+            and saved_batch_size is not None
+            and int(saved_batch_size) != int(cur_batch_size)
+        ):
+            logger.warning(
+                "Skipping %s state on checkpoint resume: saved batch_size=%s != current batch_size=%s.",
+                name,
+                saved_batch_size,
+                cur_batch_size,
+            )
+            return False
+        try:
+            loader.load_state_dict(saved_state)
+            return True
+        except ValueError as exc:
+            logger.warning(
+                "Skipping %s state on checkpoint resume due to incompatible state: %s",
+                name,
+                exc,
+            )
+            return False
 
     def load_checkpoint(self, path: str | Path) -> dict[str, Any]:
         payload = torch.load(Path(path), map_location=self.device, weights_only=False)
@@ -743,22 +914,17 @@ class KerbalTrainer:
         self.optimizer.load_state_dict(payload["optimizer"])
         if payload.get("scheduler") is not None:
             self.scheduler.load_state_dict(payload["scheduler"])
-        if payload.get("dataloader") is not None and hasattr(self.train_loader, "load_state_dict"):
-            self.train_loader.load_state_dict(payload["dataloader"])
-        if (
-            self.anneal_loader is not None
-            and payload.get("anneal_dataloader") is not None
-            and hasattr(self.anneal_loader, "load_state_dict")
-        ):
-            self.anneal_loader.load_state_dict(payload["anneal_dataloader"])
+        if payload.get("dataloader") is not None:
+            self._try_load_dataloader_state(self.train_loader, payload["dataloader"], "dataloader")
+        if self.anneal_loader is not None and payload.get("anneal_dataloader") is not None:
+            self._try_load_dataloader_state(
+                self.anneal_loader, payload["anneal_dataloader"], "anneal_dataloader"
+            )
         self.step = int(payload.get("step", 0))
         self.tokens_seen = int(payload.get("tokens_seen", 0))
         self.best_val_loss = float(payload.get("best_val_loss", float("inf")))
         self._using_anneal_loader = bool(
-            payload.get(
-                "anneal_active",
-                self.anneal_loader is not None and self.step >= self.anneal_start_step,
-            )
+            self.anneal_loader is not None and self.step >= self.anneal_start_step
         )
         if payload.get("rng_state") is not None:
             _restore_rng_state(payload["rng_state"])
@@ -792,6 +958,9 @@ class KerbalTrainer:
                     using_anneal = self.anneal_loader is not None and self.step >= self.anneal_start_step
                     self._using_anneal_loader = using_anneal
                     active_loader = self.anneal_loader if using_anneal else self.train_loader
+                    active_grad_accum = (
+                        self.anneal_grad_accum_steps if using_anneal else self.config.grad_accum_steps
+                    )
 
                     self.optimizer.zero_grad(set_to_none=True)
                     step_start = time.monotonic()
@@ -803,7 +972,7 @@ class KerbalTrainer:
                     sparsity_floats: list[float] = []
                     sparsity_tensor_count = 0
 
-                    for _micro in range(self.config.grad_accum_steps):
+                    for _micro in range(active_grad_accum):
                         input_ids, labels = next(active_loader)
                         input_ids = input_ids.to(self.device)
                         labels = labels.to(self.device)
@@ -826,7 +995,7 @@ class KerbalTrainer:
                                 total_loss = primary_loss
                                 if aux_l1 is not None and sched_state.l1_weight > 0.0:
                                     total_loss = total_loss + sched_state.l1_weight * aux_l1
-                                scaled_loss = total_loss / float(self.config.grad_accum_steps)
+                                scaled_loss = total_loss / float(active_grad_accum)
                             scaled_loss.backward()
 
                             loss_det = primary_loss.detach()
@@ -842,7 +1011,7 @@ class KerbalTrainer:
                                 total_loss = ce_loss
                                 if aux_l1 is not None and sched_state.l1_weight > 0.0:
                                     total_loss = total_loss + sched_state.l1_weight * aux_l1
-                                scaled_loss = total_loss / float(self.config.grad_accum_steps)
+                                scaled_loss = total_loss / float(active_grad_accum)
                             scaled_loss.backward()
 
                             ce_det = ce_loss.detach()
@@ -869,7 +1038,7 @@ class KerbalTrainer:
                     )
                     if should_log:
                         accum_loss = (
-                            float(accum_loss_t.item()) / float(self.config.grad_accum_steps)
+                            float(accum_loss_t.item()) / float(active_grad_accum)
                             if accum_loss_t is not None
                             else 0.0
                         )
@@ -898,6 +1067,22 @@ class KerbalTrainer:
                             "step": self.step,
                             "phase": sched_state.phase,
                             "anneal_active": using_anneal,
+                            "seq_len": int(
+                                getattr(
+                                    active_loader,
+                                    "seq_len",
+                                    self.anneal_seq_len if using_anneal else self.config.seq_len,
+                                )
+                            ),
+                            "micro_batch_size": int(
+                                getattr(
+                                    active_loader,
+                                    "batch_size",
+                                    self.anneal_batch_size if using_anneal else self.config.batch_size,
+                                )
+                            ),
+                            "grad_accum_steps": int(active_grad_accum),
+                            "step_tokens": int(accum_tokens),
                             "lr_mult": sched_state.lr_mult,
                             "qat_factor": sched_state.qat_factor,
                             "l1_weight": sched_state.l1_weight,
@@ -906,11 +1091,12 @@ class KerbalTrainer:
                             **vitals,
                         }
                         if accum_ce_t is not None and accum_kl_t is not None:
-                            rec["ce_loss"] = float(accum_ce_t.item()) / float(self.config.grad_accum_steps)
-                            rec["kl_loss"] = float(accum_kl_t.item()) / float(self.config.grad_accum_steps)
+                            rec["ce_loss"] = float(accum_ce_t.item()) / float(active_grad_accum)
+                            rec["kl_loss"] = float(accum_kl_t.item()) / float(active_grad_accum)
                         self._log_metrics(rec)
                     else:
                         self._pending_loss_t = accum_loss_t
+                        self._pending_grad_accum = active_grad_accum
                         self._pending_sparsity_t = sparsity_sum_t
                         self._pending_sparsity_count = sparsity_tensor_count
                         self._pending_sparsity_floats = sparsity_floats
@@ -929,15 +1115,15 @@ class KerbalTrainer:
             finally:
                 pending_loss = getattr(self, "_pending_loss_t", None)
                 if pending_loss is not None:
-                    self.last_train_loss = float(pending_loss.item()) / float(
-                        self.config.grad_accum_steps
-                    )
+                    pending_ga = int(getattr(self, "_pending_grad_accum", self.config.grad_accum_steps))
+                    self.last_train_loss = float(pending_loss.item()) / float(pending_ga)
                     self._pending_loss_t = None
                 pending_sp = getattr(self, "_pending_sparsity_t", None)
                 pending_cnt = int(getattr(self, "_pending_sparsity_count", 0))
                 if pending_sp is not None and pending_cnt > 0:
                     self.last_sparsity = float(pending_sp.item()) / float(pending_cnt)
                     self._pending_sparsity_t = None
+                self.wait_for_cloud_sync()
                 self.vitals.close()
 
         elapsed = max(1e-9, time.monotonic() - train_start)
@@ -976,6 +1162,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--cu-per-hour", type=float, default=1.96)
     parser.add_argument("--colab-unassign-on-exit", action="store_true")
     parser.add_argument("--drive-sync-dir", type=str, default=None)
+    parser.add_argument(
+        "--cloud-sync-cmd",
+        type=str,
+        default=None,
+        help="Optional shell command template run asynchronously after checkpoint saves. Supports {ckpt_path}, {tag}, {step}.",
+    )
     parser.add_argument("--resume", type=str, default=None, help="Checkpoint path to resume from.")
     parser.add_argument("--device", type=str, default="auto", help="Device: auto, cuda, xla, cpu.")
     parser.add_argument("--compile", action="store_true", help="Enable torch.compile on CUDA.")
@@ -998,6 +1190,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=int,
         default=None,
         help="Step to swap to --anneal-manifest (defaults to WSD decay_start = total_steps - decay_steps).",
+    )
+    parser.add_argument(
+        "--anneal-seq-len",
+        type=int,
+        default=None,
+        help="Optional sequence length for WSD annealing (auto-scales micro-batch size to preserve tokens/step).",
     )
     parser.add_argument(
         "--teacher-checkpoint",
@@ -1067,6 +1265,8 @@ def main(argv: list[str] | None = None) -> int:
     pre_cfg.cu_per_hour = args.cu_per_hour
     pre_cfg.colab_unassign_on_exit = args.colab_unassign_on_exit
     pre_cfg.drive_sync_dir = args.drive_sync_dir
+    if args.cloud_sync_cmd is not None:
+        pre_cfg.cloud_sync_cmd = args.cloud_sync_cmd
     pre_cfg.device = args.device
     if args.compile:
         pre_cfg.compile_model = True
@@ -1079,6 +1279,8 @@ def main(argv: list[str] | None = None) -> int:
         pre_cfg.anneal_manifest = args.anneal_manifest
     if args.anneal_start_step is not None:
         pre_cfg.anneal_start_step = args.anneal_start_step
+    if args.anneal_seq_len is not None:
+        pre_cfg.anneal_seq_len = args.anneal_seq_len
     if args.teacher_checkpoint is not None:
         pre_cfg.teacher_checkpoint = args.teacher_checkpoint
     if args.teacher_model is not None:

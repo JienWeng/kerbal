@@ -36,11 +36,54 @@ def _tiny_config(tie_word_embeddings: bool = True) -> ModelConfig:
 
 
 @pytest.mark.parametrize(
-    ("filename", "expected_name", "expected_layers", "expected_dn", "expected_gqa"),
+    (
+        "filename",
+        "expected_name",
+        "expected_layers",
+        "expected_dn",
+        "expected_gqa",
+        "expected_vocab_size",
+        "expected_eos_token_id",
+        "expected_data_mix",
+    ),
     [
-        ("nano_150m.yaml", "nano-150m", 12, 9, 3),
-        ("mini_500m.yaml", "mini-500m", 20, 15, 5),
-        ("base_1_5b.yaml", "base-1.5b", 24, 18, 6),
+        (
+            "nano_150m.yaml",
+            "nano-150m",
+            12,
+            9,
+            3,
+            32768,
+            None,
+            {"starcoder2": 0.50, "fineweb_edu": 0.35, "finemath": 0.15},
+        ),
+        (
+            "mini_500m.yaml",
+            "mini-500m",
+            20,
+            15,
+            5,
+            151936,
+            151643,
+            {
+                "opc_code": 0.30,
+                "fineweb_edu": 0.25,
+                "dclm": 0.15,
+                "cosmopedia_v2": 0.15,
+                "finemath": 0.10,
+                "wikipedia": 0.05,
+            },
+        ),
+        (
+            "base_1_5b.yaml",
+            "base-1.5b",
+            24,
+            18,
+            6,
+            32768,
+            None,
+            {"starcoder2": 0.50, "fineweb_edu": 0.35, "finemath": 0.15},
+        ),
     ],
 )
 def test_yaml_presets_load_and_validate(
@@ -49,6 +92,9 @@ def test_yaml_presets_load_and_validate(
     expected_layers: int,
     expected_dn: int,
     expected_gqa: int,
+    expected_vocab_size: int,
+    expected_eos_token_id: int | None,
+    expected_data_mix: dict[str, float],
 ) -> None:
     path = REPO_ROOT / "configs" / filename
     m_cfg, t_cfg, i_cfg = load_config(path)
@@ -59,12 +105,13 @@ def test_yaml_presets_load_and_validate(
     assert m_cfg.n_layers == expected_layers
     assert m_cfg.ffn_hidden % 64 == 0
     assert m_cfg.n_heads * m_cfg.head_dim == m_cfg.d_model
-    assert m_cfg.vocab_size == 32768
+    assert m_cfg.vocab_size == expected_vocab_size
+    assert m_cfg.eos_token_id == expected_eos_token_id
     ltypes = m_cfg.layer_types()
     assert ltypes.count("deltanet") == expected_dn
     assert ltypes.count("gqa") == expected_gqa
 
-    assert t_cfg.data_mix == {"starcoder2": 0.50, "fineweb_edu": 0.35, "finemath": 0.15}
+    assert t_cfg.data_mix == expected_data_mix
     assert isinstance(t_cfg.relu2_l1_weight, float)
     assert isinstance(t_cfg.muon_lr, float)
     assert i_cfg.pack_format == "T5_160"
